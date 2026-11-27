@@ -1,0 +1,591 @@
+//! Conversaciones de la ventana: listar, abrir, borrar y migrar.
+//!
+//! El formato en disco, la
+//! escritura atómica y la validación viven en `orus_harness::sessions`; aquí
+//! se eligen la carpeta, el alcance de usuario/organización y el prefijo
+//! histórico `c-` de la ventana.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
+
+use chrono::{DateTime, Utc};
+use orus_harness::sessions::{self, Info, Session, SessionsError, Store, VERSION};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::sync::lock;
+
+/// Lo que la lista de la ventana necesita, sin los mensajes
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConversationInfo {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "title")]
+    pub title: String,
+    #[serde(rename = "at")]
+    pub at: DateTime<Utc>,
+    #[serde(rename = "messages")]
+    pub messages: usize,
+}
+
+/// `config.DataDir/conversations`.
+pub fn conversations_dir() -> PathBuf {
+    orus_config::data_dir().join("conversations")
+}
+
+/// El mismo almacén del arnés con la carpeta y el prefijo que la ventana ya
+/// tenía. El prefijo conserva `c-<id>.json`.
+pub fn conversation_store() -> Store {
+    Store {
+        dir: conversations_dir(),
+        prefix: "c-".to_owned(),
+    }
+}
+
+/// Las conversaciones guardadas por la ventana.
+#[derive(Debug, Clone)]
+pub struct Conversations {
+    pub store: Store,
+    scope: Arc<Mutex<Option<Scope>>>,
+    require_scope: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scope {
+    user_id: String,
+    org_slug: String,
+}
+
+impl Scope {
+    fn directory(&self, base: &std::path::Path) -> PathBuf {
+        base.join("owners")
+            .join(huella_scope(&self.user_id))
+            .join(huella_scope(&self.org_slug))
+    }
+}
+
+fn huella_scope(parte: &str) -> String {
+    let digest = Sha256::digest(parte.as_bytes());
+    hex::encode(&digest[..16])
+}
+
+#[derive(Default, Deserialize)]
+struct OwnerArchivo {
+    #[serde(default)]
+    owner_id: String,
+    #[serde(default)]
+    org_slug: String,
+}
+
+fn owner_coincide(scope: &Option<Scope>, owner_id: &str, org_slug: &str) -> bool {
+    let Some(scope) = scope else {
+        return true;
+    };
+    (owner_id.is_empty() || owner_id == scope.user_id)
+        && (org_slug.is_empty() || org_slug == scope.org_slug)
+}
+
+/// Huella de un archivo: nombre, tamaño y fecha de modificación. Comparar
+/// huellas solo mira metadata; leer y parsear el contenido es lo caro (#95).
+type Huella = (String, u64, Option<SystemTime>);
+
+/// Cache por directorio: la última lista calculada con la huella que la
+/// produjo, y los archivos que `migrate` ya revisó. Varias instancias de
+/// `Conversations` apuntan al mismo directorio: el cache es del proceso.
+#[derive(Default)]
+struct CacheConversaciones {
+    migrados: HashSet<Huella>,
+    lista: Option<(Vec<Huella>, Vec<ConversationInfo>)>,
+}
+
+static CACHE: LazyLock<Mutex<HashMap<PathBuf, CacheConversaciones>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MIGRACION_LEGACY: Mutex<()> = Mutex::new(());
+
+/// Huellas de los archivos de conversación del directorio, ordenadas por
+/// nombre. Solo metadata: ningún contenido se lee acá.
+fn huellas_dir(dir: &std::path::Path, prefix: &str) -> Vec<Huella> {
+    let Ok(entradas) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut huellas = Vec::new();
+    for entrada in entradas.flatten() {
+        if entrada.file_type().is_ok_and(|tipo| tipo.is_dir()) {
+            continue;
+        }
+        let Some(nombre) = entrada.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = nombre
+            .strip_prefix(prefix)
+            .and_then(|resto| resto.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if !sessions::valid_id(id) {
+            continue;
+        }
+        if let Some(huella) = huella_de(&entrada, nombre) {
+            huellas.push(huella);
+        }
+    }
+    huellas.sort();
+    huellas
+}
+
+fn huella_de(entrada: &fs::DirEntry, nombre: String) -> Option<Huella> {
+    let meta = entrada.metadata().ok()?;
+    Some((nombre, meta.len(), meta.modified().ok()))
+}
+
+fn lista_cacheada(dir: &std::path::Path, huellas: &[Huella]) -> Option<Vec<ConversationInfo>> {
+    let cache = lock(&CACHE);
+    let entrada = cache.get(dir)?;
+    let (huella_cache, lista) = entrada.lista.as_ref()?;
+    (huella_cache.as_slice() == huellas).then(|| lista.clone())
+}
+
+fn guardar_lista_cache(dir: &std::path::Path, huellas: Vec<Huella>, lista: &[ConversationInfo]) {
+    let mut cache = lock(&CACHE);
+    let entrada = cache.entry(dir.to_path_buf()).or_default();
+    // Las huellas de archivos que ya no existen no se acumulan.
+    let nombres: HashSet<&str> = huellas
+        .iter()
+        .map(|(nombre, _, _)| nombre.as_str())
+        .collect();
+    entrada
+        .migrados
+        .retain(|(nombre, _, _)| nombres.contains(nombre.as_str()));
+    entrada.lista = Some((huellas, lista.to_vec()));
+}
+
+impl Conversations {
+    pub fn new() -> Self {
+        Self::with_store(conversation_store())
+    }
+
+    pub fn with_store(store: Store) -> Self {
+        Self {
+            store,
+            scope: Arc::new(Mutex::new(None)),
+            require_scope: true,
+        }
+    }
+
+    /// Almacén sin ámbito para pruebas y adaptadores que ya aíslan la carpeta.
+    #[doc(hidden)]
+    pub fn with_unscoped_store(store: Store) -> Self {
+        Self {
+            store,
+            scope: Arc::new(Mutex::new(None)),
+            require_scope: false,
+        }
+    }
+
+    fn scope_actual(&self) -> Result<Option<Scope>, SessionsError> {
+        let scope = lock(&self.scope).clone();
+        if self.require_scope && scope.is_none() {
+            return Err(SessionsError::ScopeRequired);
+        }
+        Ok(scope)
+    }
+
+    pub fn current_store(&self) -> Store {
+        let scope = lock(&self.scope).clone();
+        self.store_en(&scope)
+    }
+
+    fn store_en(&self, scope: &Option<Scope>) -> Store {
+        match scope {
+            Some(scope) => Store {
+                dir: scope.directory(&self.store.dir),
+                prefix: self.store.prefix.clone(),
+            },
+            None => self.store.clone(),
+        }
+    }
+
+    pub fn bind(&self, user_id: &str, org_slug: &str) -> Result<bool, SessionsError> {
+        if user_id.trim().is_empty() || org_slug.trim().is_empty() {
+            return Ok(self.unbind());
+        }
+        let nuevo = Scope {
+            user_id: user_id.to_owned(),
+            org_slug: org_slug.to_owned(),
+        };
+        let mut scope = lock(&self.scope);
+        if scope.as_ref() == Some(&nuevo) {
+            return Ok(false);
+        }
+        self.migrate_legacy(&nuevo)?;
+        *scope = Some(nuevo);
+        Ok(true)
+    }
+
+    pub fn unbind(&self) -> bool {
+        lock(&self.scope).take().is_some()
+    }
+
+    fn migrate_legacy(&self, scope: &Scope) -> Result<(), SessionsError> {
+        let _migracion = lock(&MIGRACION_LEGACY);
+        let destino = scope.directory(&self.store.dir);
+        fs::create_dir_all(&destino)?;
+        let entradas = match fs::read_dir(&self.store.dir) {
+            Ok(entradas) => entradas,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let store = Store {
+            dir: destino,
+            prefix: self.store.prefix.clone(),
+        };
+        let mut pendientes = Vec::new();
+        for entrada in entradas {
+            let entrada = entrada?;
+            if entrada.file_type().is_ok_and(|tipo| tipo.is_dir()) {
+                continue;
+            }
+            let Some(nombre) = entrada.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(id) = sessions::id_de_archivo(&nombre, &self.store.prefix) else {
+                continue;
+            };
+            pendientes.push((entrada.path(), store.path(id)?));
+        }
+        for (origen, destino) in &pendientes {
+            if destino.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "la conversación {} ya existe en la carpeta de esta cuenta",
+                        origen.display()
+                    ),
+                )
+                .into());
+            }
+        }
+        for (origen, destino) in pendientes {
+            fs::rename(origen, destino)?;
+        }
+        Ok(())
+    }
+
+    /// Borra todos los datos de conversación. Solo se usa al desinstalar con
+    /// permiso explícito para borrar datos; nunca al cerrar sesión.
+    pub fn clear_all(&self) -> Result<(), SessionsError> {
+        match fs::remove_dir_all(&self.store.dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Lista de la más reciente a la más vieja.
+    /// Con el directorio sin cambios la lista sale del cache: no se relee ni
+    /// se reparsea el contenido de cada archivo en cada llamada (#95).
+    pub fn list(&self) -> Result<Vec<ConversationInfo>, SessionsError> {
+        let scope = self.scope_actual()?;
+        let store = self.store_en(&scope);
+        let huellas = huellas_dir(&store.dir, &store.prefix);
+        if let Some(lista) = lista_cacheada(&store.dir, &huellas) {
+            return Ok(lista);
+        }
+        self.migrate();
+        // La migración pudo cambiar archivos: la huella que se cachea es la
+        // del directorio después de migrar.
+        let huellas = huellas_dir(&store.dir, &store.prefix);
+        let mut salida: Vec<ConversationInfo> = store
+            .list()?
+            .into_iter()
+            .filter(|info| owner_coincide(&scope, &info.owner_id, &info.org_slug))
+            .map(conversacion)
+            .collect();
+        // Un archivo con el prefijo que el store no puede leer no desaparece:
+        // se lista como ilegible para que la persona sepa que sigue ahí.
+        let mut vistos: HashSet<String> = salida.iter().map(|c| c.id.clone()).collect();
+        if let Ok(entradas) = fs::read_dir(&store.dir) {
+            for entrada in entradas.flatten() {
+                let Some(nombre) = entrada.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(id) = nombre
+                    .strip_prefix(&store.prefix)
+                    .and_then(|resto| resto.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if !sessions::valid_id(id) || !vistos.insert(id.to_owned()) {
+                    continue;
+                }
+                let datos = fs::read(entrada.path()).unwrap_or_default();
+                let objeto = serde_json::from_slice::<Value>(&datos).ok();
+                if let Some(objeto) = objeto.as_ref()
+                    && !owner_coincide(
+                        &scope,
+                        objeto.get("owner_id").and_then(Value::as_str).unwrap_or(""),
+                        objeto.get("org_slug").and_then(Value::as_str).unwrap_or(""),
+                    )
+                {
+                    continue;
+                }
+                let futuro = objeto
+                    .as_ref()
+                    .and_then(|valor| valor.get("version"))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|version| version > VERSION);
+                let vacio = objeto
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some_and(|objeto| !objeto.contains_key("version") && legacy_vacia(objeto));
+                if futuro || vacio {
+                    continue;
+                }
+                let at = entrada
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_else(|_| Utc::now());
+                salida.push(ConversationInfo {
+                    id: id.to_owned(),
+                    title: "Conversación ilegible".to_owned(),
+                    at,
+                    messages: 0,
+                });
+            }
+        }
+        guardar_lista_cache(&store.dir, huellas, &salida);
+        Ok(salida)
+    }
+
+    /// Carga una conversación para que el borde la aplique, sin el estado de pantalla.
+    pub fn load(&self, id: &str) -> Result<Session, SessionsError> {
+        let scope = self.scope_actual()?;
+        self.migrate();
+        let sesion = self.store_en(&scope).load(id)?;
+        if !owner_coincide(&scope, &sesion.owner_id, &sesion.org_slug) {
+            return Err(SessionsError::OwnerMismatch);
+        }
+        Ok(sesion)
+    }
+
+    /// Borra una; con id vacío borra todas. El
+    /// reinicio de la conversación abierta lo decide O5-06.
+    pub fn delete(&self, id: &str) -> Result<(), SessionsError> {
+        let scope = self.scope_actual()?;
+        let store = self.store_en(&scope);
+        if id.is_empty() {
+            return self.clear_en(&store, &scope);
+        }
+        match store.load(id) {
+            Ok(sesion) if !owner_coincide(&scope, &sesion.owner_id, &sesion.org_slug) => {
+                return Err(SessionsError::OwnerMismatch);
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        store.delete(id)
+    }
+
+    /// Borra solo los archivos de conversación de la ventana
+    pub fn clear(&self) -> Result<(), SessionsError> {
+        let scope = self.scope_actual()?;
+        self.clear_en(&self.store_en(&scope), &scope)
+    }
+
+    fn clear_en(&self, store: &Store, scope: &Option<Scope>) -> Result<(), SessionsError> {
+        let entradas = match fs::read_dir(&store.dir) {
+            Ok(entradas) => entradas,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entrada in entradas {
+            let entrada = entrada?;
+            if entrada.file_type().is_ok_and(|tipo| tipo.is_dir()) {
+                continue;
+            }
+            let Some(nombre) = entrada.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(id) = sessions::id_de_archivo(&nombre, &store.prefix) else {
+                continue;
+            };
+            let owner = fs::File::open(entrada.path()).ok().and_then(|archivo| {
+                serde_json::from_reader::<_, OwnerArchivo>(std::io::BufReader::new(archivo)).ok()
+            });
+            if let Some(owner) = owner
+                && !owner_coincide(scope, &owner.owner_id, &owner.org_slug)
+            {
+                continue;
+            }
+            store.delete(id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_if_owned(&self, sesion: &Session) -> Result<(), SessionsError> {
+        let scope = match self.scope_actual() {
+            Ok(scope) => scope,
+            Err(SessionsError::ScopeRequired) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if let Some(scope) = &scope
+            && (sesion.owner_id != scope.user_id || sesion.org_slug != scope.org_slug)
+        {
+            return Ok(());
+        }
+        let store = self.store_en(&scope);
+        if let Ok(actual) = store.load(&sesion.id)
+            && actual.owner_id == sesion.owner_id
+            && actual.org_slug == sesion.org_slug
+        {
+            store.delete(&sesion.id)?;
+        }
+        Ok(())
+    }
+
+    /// Guarda la foto completa.
+    pub fn save(&self, session: &mut Session) -> Result<(), SessionsError> {
+        let scope = self.scope_actual()?;
+        if let Some(scope) = scope.clone() {
+            if !owner_coincide(&Some(scope.clone()), &session.owner_id, &session.org_slug) {
+                return Err(SessionsError::OwnerMismatch);
+            }
+            session.owner_id = scope.user_id;
+            session.org_slug = scope.org_slug;
+        }
+        self.store_en(&scope).save(Some(session))
+    }
+
+    /// Id del reloj en nanosegundos; si el reloj no los da, micros
+    pub fn new_id(&self) -> String {
+        let ahora = Utc::now();
+        match ahora.timestamp_nanos_opt() {
+            Some(nanos) => nanos.to_string(),
+            None => ahora.timestamp_micros().to_string(),
+        }
+    }
+
+    /// Convierte los archivos del formato viejo al compartido
+    /// Es idempotente. Solo lee el contenido de
+    /// los archivos cuya huella no fue revisada todavía: un archivo ya
+    /// migrado (o ya en el formato nuevo) no se reparsea en cada llamada
+    /// (#95).
+    pub fn migrate(&self) {
+        let Ok(scope) = self.scope_actual() else {
+            return;
+        };
+        let store = self.store_en(&scope);
+        let Ok(entradas) = fs::read_dir(&store.dir) else {
+            return;
+        };
+        let mut cache = lock(&CACHE);
+        let revisados = &mut cache.entry(store.dir.clone()).or_default().migrados;
+        for entrada in entradas.flatten() {
+            if entrada.file_type().is_ok_and(|tipo| tipo.is_dir()) {
+                continue;
+            }
+            let Some(nombre) = entrada.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(id) = nombre
+                .strip_prefix(&store.prefix)
+                .and_then(|resto| resto.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if !sessions::valid_id(id) {
+                continue;
+            }
+            let id = id.to_owned();
+            let Some(huella) = huella_de(&entrada, nombre) else {
+                continue;
+            };
+            if revisados.contains(&huella) {
+                continue;
+            }
+            let Ok(datos) = fs::read(entrada.path()) else {
+                revisados.insert(huella);
+                continue;
+            };
+            let Ok(Value::Object(mut objeto)) = serde_json::from_slice::<Value>(&datos) else {
+                revisados.insert(huella);
+                continue;
+            };
+            // Un archivo con `version` ya es del formato compartido: aunque
+            // esta versión no lo entienda, no se reescribe como si fuera viejo.
+            if objeto.contains_key("version") || !objeto.contains_key("at") {
+                revisados.insert(huella);
+                continue;
+            }
+            if legacy_vacia(&objeto) {
+                revisados.insert(huella);
+                continue;
+            }
+            let Some(at) = objeto.get("at").cloned() else {
+                revisados.insert(huella);
+                continue;
+            };
+            objeto.insert("version".to_owned(), Value::from(VERSION));
+            objeto.remove("at");
+            objeto.insert("created".to_owned(), at.clone());
+            objeto.insert("updated".to_owned(), at);
+            let Ok(mut sesion) = serde_json::from_value::<Session>(Value::Object(objeto)) else {
+                revisados.insert(huella);
+                continue;
+            };
+            sesion.id = id;
+            if let Some(scope) = &scope {
+                sesion.owner_id = scope.user_id.clone();
+                sesion.org_slug = scope.org_slug.clone();
+            }
+            // Un archivo que no se puede guardar no corta la
+            // migración de los demás. Si el guardado falla, la huella no se
+            // marca: el próximo intento vuelve a leerlo.
+            if store.save(Some(&mut sesion)).is_ok() {
+                revisados.insert(huella);
+                // El archivo migrado tiene otra huella: se marca también para
+                // que la próxima lista no lo vuelva a leer.
+                if let Ok(meta) = fs::metadata(entrada.path()) {
+                    revisados.insert((
+                        entrada.file_name().to_string_lossy().into_owned(),
+                        meta.len(),
+                        meta.modified().ok(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Default for Conversations {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn conversacion(info: Info) -> ConversationInfo {
+    ConversationInfo {
+        id: info.id,
+        title: info.title,
+        at: info.updated,
+        messages: info.messages,
+    }
+}
+
+/// Los mensajes vacíos y el título vacío no son una conversación
+fn legacy_vacia(objeto: &serde_json::Map<String, Value>) -> bool {
+    let sin_mensajes = objeto
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    let sin_titulo = objeto
+        .get("title")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    sin_mensajes && sin_titulo
+}
