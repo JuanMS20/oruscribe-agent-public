@@ -247,11 +247,12 @@ function Test-AuthenticodePublicado {
     param(
         [string]$Directorio,
         [string]$Version,
+        [string]$ArchivoWindows = 'Oruscribe.Agente.exe',
         [switch]$PermitirSinAuthenticode,
         [string]$MotivoSinAuthenticode = ''
     )
 
-    foreach ($nombre in @('Oruscribe.Agente.exe', "Oruscribe-Agente-Setup-$Version.exe")) {
+    foreach ($nombre in @($ArchivoWindows, "Oruscribe-Agente-Setup-$Version.exe")) {
         $ruta = Join-Path $Directorio $nombre
         if (-not (Test-Path -LiteralPath $ruta -PathType Leaf)) {
             throw "Falta el asset $ruta en $Directorio"
@@ -400,7 +401,7 @@ try {
     $huella = $env:ORUSCRIBE_AUTHENTICODE_THUMBPRINT
     if ($PermitirSinAuthenticode -and -not $huella) {
         Write-Warning "Windows $Version se empaqueta sin Authenticode por excepción: $MotivoSinAuthenticode"
-        Test-AuthenticodePublicado -Directorio $out -Version $Version -PermitirSinAuthenticode -MotivoSinAuthenticode $MotivoSinAuthenticode
+        Test-AuthenticodePublicado -Directorio $out -Version $Version -ArchivoWindows 'Oruscribe Agente.exe' -PermitirSinAuthenticode -MotivoSinAuthenticode $MotivoSinAuthenticode
     } else {
         $null = Firmar-Authenticode -Archivo $exe -Huella $huella
         $null = Firmar-Authenticode -Archivo $installer -Huella $huella

@@ -206,8 +206,10 @@ try {
             $dirExcepcion = Join-Path $dir 'excepcion-authenticode'
             New-Item -ItemType Directory -Path $dirExcepcion | Out-Null
             Copy-Item -LiteralPath $ensamblado -Destination (Join-Path $dirExcepcion 'Oruscribe.Agente.exe')
+            Copy-Item -LiteralPath $ensamblado -Destination (Join-Path $dirExcepcion 'Oruscribe Agente.exe')
             Copy-Item -LiteralPath $ensamblado -Destination (Join-Path $dirExcepcion 'Oruscribe-Agente-Setup-9.9.9.exe')
             Test-AuthenticodePublicado -Directorio $dirExcepcion -Version '9.9.9' -PermitirSinAuthenticode -MotivoSinAuthenticode 'prueba controlada de la excepción'
+            Test-AuthenticodePublicado -Directorio $dirExcepcion -Version '9.9.9' -ArchivoWindows 'Oruscribe Agente.exe' -PermitirSinAuthenticode -MotivoSinAuthenticode 'prueba controlada de la excepción'
             $rechazado = $false
             try {
                 Test-AuthenticodePublicado -Directorio $dir -Version '9.9.9' -PermitirSinAuthenticode -MotivoSinAuthenticode 'no debe aceptar archivos inválidos'
