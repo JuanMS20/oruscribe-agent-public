@@ -16,4 +16,5 @@ Sin migración de datos. Backend: sin cambios.
 - Los ajustes antiguos sin un modo explícito pasan a «Pedir permiso».
 - La actualización mantiene un binario `.old` en Linux como respaldo.
 - **Windows 0.8.7 no tiene certificado Authenticode:** se publica por excepción explícita. El manifiesto sí está firmado con Ed25519 y los hashes se verifican; Windows puede mostrar editor desconocido y SmartScreen puede bloquear la instalación.
+- **Linux requiere glibc 2.39 o más nueva** (Ubuntu 24.04 o superior). En Ubuntu 22.04 el instalador se detiene con un aviso claro en vez de instalar un binario que no arrancaría.
 - Dependencias actualizadas: `url` 2.5.9, `cookie` 0.18.3 y `form_urlencoded` 1.2.3.

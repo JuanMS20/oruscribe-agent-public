@@ -8,7 +8,7 @@ Sin migración de datos. Backend: sin cambios.
 - Conversaciones: quedan aisladas por usuario y organización, con migración por movimiento de los archivos antiguos y serializada ante conexiones simultáneas. El agente local sin sesión puede guardar; cambiar de organización o cerrar sesión ya no borra el historial.
 - Costes: el despertar pasa su presupuesto restante al turno; el runner corta antes de compactar, pedir, reintentar o delegar cuando no queda cupo, limita la salida por proveedor y cuenta también los tokens de respuestas parciales y subagentes.
 - Publicación: no hay `-SkipTests` y el manifiesto siempre exige firma Ed25519. Authenticode sigue siendo obligatorio por defecto; la excepción debe declararse con switch y motivo. Windows exige suite completa, humo y hashes ligados a la URL pública exacta; Linux conserva `.old`, verifica la copia instalada y sabe volver atrás.
-- Dependencias: `url` 2.5.9, `cookie` 0.18.3 y `form_urlencoded` 1.2.3; queda documentado el bloqueo de `glib` por `webkit2gtk`.
+- Dependencias: `url` 2.5.9, `cookie` 0.18.3 y `form_urlencoded` 1.2.3; queda documentado el bloqueo de `glib` por `webkit2gtk`. El binario Linux requiere glibc 2.39 o más nueva.
 - Interfaz y documentación: dejan de prometer aprobación siempre, acceso local implícito o modo Autónomo por defecto.
 
 ## 0.8.6

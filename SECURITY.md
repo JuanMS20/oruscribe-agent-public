@@ -100,6 +100,9 @@ esa persona puede leer la memoria del proceso.
   `webkit2gtk 2.0.2` todavía fija la rama anterior; forzar la actualización rompe
   el WebView. Queda pendiente una migración del stack Linux. `url 2.5.9` y
   `cookie 0.18.3` ya están actualizados en el lockfile.
+- **glibc del paquete Linux 0.8.7.** El binario pide glibc 2.39 o más nueva;
+  Ubuntu 22.04 no puede ejecutarlo y `install.sh` se detiene con un aviso claro.
+  Ubuntu 24.04 instaló y abrió el paquete publicado correctamente.
 - **Fotos de perfil de direcciones arbitrarias.** La interfaz carga imágenes
   `https` que pone otra persona; eso revela la IP de quien mira. Está pendiente
   de decisión (sección 7 del prompt del arnés).
