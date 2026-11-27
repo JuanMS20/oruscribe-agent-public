@@ -92,8 +92,10 @@ esa persona puede leer la memoria del proceso.
 - **Términos versionados en el servidor (B3).** El texto y la versión existen en
   el cliente, pero no hay tablas que guarden la aceptación.
 - **Certificado de firma de Windows (B5).** Las releases anteriores pueden estar
-  sin firmar y SmartScreen puede avisar. El flujo de publicación actual exige un
-  certificado Authenticode válido y se detiene si no está configurado.
+  sin firmar y SmartScreen puede avisar. El flujo de publicación exige por defecto
+  un certificado Authenticode válido; una excepción debe declararse con switch y
+  motivo, y solo se acepta si los binarios están `NotSigned`, no si la firma es
+  inválida o fue modificada.
 - **`glib 0.18.5` en Linux.** Los avisos conocidos exigen `glib >= 0.20`, pero
   `webkit2gtk 2.0.2` todavía fija la rama anterior; forzar la actualización rompe
   el WebView. Queda pendiente una migración del stack Linux. `url 2.5.9` y
@@ -130,8 +132,9 @@ esa persona puede leer la memoria del proceso.
 1. `scripts/release.ps1` exige la URL pública exacta de la release, comprueba
    que el manifiesto apunte a los assets y sus huellas, corre formato, clippy,
    suite completa, pruebas ignoradas de release, E2E y humo; compila `orus-shell`,
-   firma el ejecutable y el instalador con Authenticode, calcula sus SHA-256 y
-   escribe `latest.json` con saltos de línea LF.
+   firma el ejecutable y el instalador con Authenticode salvo excepción explícita
+   con motivo para binarios `NotSigned`, calcula sus SHA-256 y escribe `latest.json`
+   con saltos de línea LF. La firma Ed25519 del manifiesto nunca es opcional.
 2. Con `ORUSCRIBE_SIGNING_KEY` apuntando a la llave privada principal, compila
    `cargo build --workspace --locked --bin signmanifest` y ejecuta
    `target\debug\signmanifest.exe -key <llave> -sign build\release\latest.json`;

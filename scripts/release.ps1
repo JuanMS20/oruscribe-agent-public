@@ -30,7 +30,9 @@ param(
     [string]$Notes = '',
     [string]$LinuxArchive = '',
     [string]$VerificarAssets = '',
-    [switch]$SoloVerificar
+    [switch]$SoloVerificar,
+    [switch]$PermitirSinAuthenticode,
+    [string]$MotivoSinAuthenticode = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -223,8 +225,31 @@ function Test-FirmaManifiesto {
     Write-Host '  firma Ed25519: válida'
 }
 
+function Test-ExcepcionAuthenticode {
+    param(
+        [switch]$PermitirSinAuthenticode,
+        [string]$MotivoSinAuthenticode = ''
+    )
+
+    if (-not $PermitirSinAuthenticode) {
+        if (-not [string]::IsNullOrWhiteSpace($MotivoSinAuthenticode)) {
+            throw '-MotivoSinAuthenticode requiere -PermitirSinAuthenticode'
+        }
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($MotivoSinAuthenticode)) {
+        throw '-PermitirSinAuthenticode exige -MotivoSinAuthenticode; la excepción debe quedar documentada'
+    }
+    Write-Warning "EXCEPCIÓN AUTENTICODE: $MotivoSinAuthenticode"
+}
+
 function Test-AuthenticodePublicado {
-    param([string]$Directorio, [string]$Version)
+    param(
+        [string]$Directorio,
+        [string]$Version,
+        [switch]$PermitirSinAuthenticode,
+        [string]$MotivoSinAuthenticode = ''
+    )
 
     foreach ($nombre in @('Oruscribe.Agente.exe', "Oruscribe-Agente-Setup-$Version.exe")) {
         $ruta = Join-Path $Directorio $nombre
@@ -232,6 +257,10 @@ function Test-AuthenticodePublicado {
             throw "Falta el asset $ruta en $Directorio"
         }
         $firma = Get-AuthenticodeSignature -FilePath $ruta -ErrorAction Stop
+        if ($PermitirSinAuthenticode -and $firma.Status -eq 'NotSigned') {
+            Write-Warning "$nombre sin Authenticode por excepción: $MotivoSinAuthenticode"
+            continue
+        }
         if ($firma.Status -ne 'Valid') {
             throw "$nombre no tiene una firma Authenticode válida: $($firma.Status)"
         }
@@ -263,12 +292,13 @@ try {
         throw "La versión pedida ($Version) no coincide con la del workspace ($workspaceVersion); el updater compara contra la compilada"
     }
     Test-BaseUrlPublica -BaseUrl $BaseUrl -Version $Version
+    Test-ExcepcionAuthenticode -PermitirSinAuthenticode:$PermitirSinAuthenticode -MotivoSinAuthenticode $MotivoSinAuthenticode
     if ($SoloVerificar) {
         if (-not $VerificarAssets) {
             throw '-SoloVerificar necesita -VerificarAssets <carpeta con los assets descargados de la release>'
         }
         Test-HuellasPublicadas -Directorio $VerificarAssets -Version $Version
-        Test-AuthenticodePublicado -Directorio $VerificarAssets -Version $Version
+        Test-AuthenticodePublicado -Directorio $VerificarAssets -Version $Version -PermitirSinAuthenticode:$PermitirSinAuthenticode -MotivoSinAuthenticode $MotivoSinAuthenticode
         $manifiesto = Join-Path $VerificarAssets 'latest.json'
         if (-not (Test-Path -LiteralPath $manifiesto -PathType Leaf)) {
             throw "Falta $manifiesto; no se dan por verificados solo los binarios"
@@ -287,7 +317,7 @@ try {
     if (-not $env:ORUSCRIBE_SIGNING_KEY -or -not (Test-Path -LiteralPath $env:ORUSCRIBE_SIGNING_KEY -PathType Leaf)) {
         throw 'Falta ORUSCRIBE_SIGNING_KEY o el archivo de llave; no se publica un manifiesto sin firma'
     }
-    if (-not $env:ORUSCRIBE_AUTHENTICODE_THUMBPRINT) {
+    if (-not $PermitirSinAuthenticode -and -not $env:ORUSCRIBE_AUTHENTICODE_THUMBPRINT) {
         throw 'Falta ORUSCRIBE_AUTHENTICODE_THUMBPRINT; no se publican binarios sin firma Authenticode'
     }
     if (-not $env:ORUSCRIBE_SENTRY_DSN) {
@@ -368,8 +398,13 @@ try {
     if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'makensis no dejó el instalador de Windows' }
 
     $huella = $env:ORUSCRIBE_AUTHENTICODE_THUMBPRINT
-    $null = Firmar-Authenticode -Archivo $exe -Huella $huella
-    $null = Firmar-Authenticode -Archivo $installer -Huella $huella
+    if ($PermitirSinAuthenticode -and -not $huella) {
+        Write-Warning "Windows $Version se empaqueta sin Authenticode por excepción: $MotivoSinAuthenticode"
+        Test-AuthenticodePublicado -Directorio $out -Version $Version -PermitirSinAuthenticode -MotivoSinAuthenticode $MotivoSinAuthenticode
+    } else {
+        $null = Firmar-Authenticode -Archivo $exe -Huella $huella
+        $null = Firmar-Authenticode -Archivo $installer -Huella $huella
+    }
 
     $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
     $installerHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLower()
@@ -412,7 +447,7 @@ try {
     Set-Content -LiteralPath $archivoHuellas -Value $huellas -Encoding ascii
     if ($VerificarAssets) {
         Test-HuellasPublicadas -Directorio $VerificarAssets -Version $Version
-        Test-AuthenticodePublicado -Directorio $VerificarAssets -Version $Version
+        Test-AuthenticodePublicado -Directorio $VerificarAssets -Version $Version -PermitirSinAuthenticode:$PermitirSinAuthenticode -MotivoSinAuthenticode $MotivoSinAuthenticode
         $manifiestoExterno = Join-Path $VerificarAssets 'latest.json'
         Test-FirmaManifiesto -Manifiesto $manifiestoExterno
         Test-ManifiestoPublicado -Manifiesto $manifiestoExterno -Directorio $VerificarAssets -Version $Version -BaseUrl $BaseUrl

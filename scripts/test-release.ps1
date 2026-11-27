@@ -7,7 +7,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($release, [ref]
 if ($errores.Count -gt 0) {
     throw ($errores | ForEach-Object { $_.Message }) -join "`n"
 }
-foreach ($nombre in @('Get-WorkspaceVersion', 'Get-Signmanifest', 'Test-BaseUrlPublica', 'Test-ManifiestoPublicado', 'Test-HuellasPublicadas', 'Test-VersionDelArbolLinux', 'Test-AuthenticodePublicado', 'Test-FirmaManifiesto')) {
+foreach ($nombre in @('Get-WorkspaceVersion', 'Get-Signmanifest', 'Test-BaseUrlPublica', 'Test-ManifiestoPublicado', 'Test-HuellasPublicadas', 'Test-VersionDelArbolLinux', 'Test-ExcepcionAuthenticode', 'Test-AuthenticodePublicado', 'Test-FirmaManifiesto')) {
     $funcion = $ast.Find({
         param($nodo)
         $nodo -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -38,6 +38,16 @@ try {
             Nombre = 'atajo de pruebas retirado'
             Argumentos = @('-Version', $version, '-SkipTests')
             Texto = 'SkipTests'
+        },
+        @{
+            Nombre = 'excepción Authenticode sin motivo'
+            Argumentos = @('-Version', $version, '-PermitirSinAuthenticode', '-SoloVerificar', '-VerificarAssets', $dir)
+            Texto = '-PermitirSinAuthenticode exige -MotivoSinAuthenticode'
+        },
+        @{
+            Nombre = 'motivo sin autorizar excepción'
+            Argumentos = @('-Version', $version, '-MotivoSinAuthenticode', 'prueba', '-SoloVerificar', '-VerificarAssets', $dir)
+            Texto = '-MotivoSinAuthenticode requiere -PermitirSinAuthenticode'
         }
     )
     foreach ($caso in $casosCli) {
@@ -188,6 +198,28 @@ try {
             throw 'binarios sin firma: el verificador Authenticode los aceptó'
         }
         Write-Host '  binarios sin Authenticode: rechazados'
+
+        Test-ExcepcionAuthenticode -PermitirSinAuthenticode -MotivoSinAuthenticode 'prueba controlada de la excepción'
+        if ($IsWindows) {
+            $ensamblado = Join-Path $dir 'sin-firma.dll'
+            Add-Type -TypeDefinition 'public class SinFirma {}' -OutputAssembly $ensamblado
+            $dirExcepcion = Join-Path $dir 'excepcion-authenticode'
+            New-Item -ItemType Directory -Path $dirExcepcion | Out-Null
+            Copy-Item -LiteralPath $ensamblado -Destination (Join-Path $dirExcepcion 'Oruscribe.Agente.exe')
+            Copy-Item -LiteralPath $ensamblado -Destination (Join-Path $dirExcepcion 'Oruscribe-Agente-Setup-9.9.9.exe')
+            Test-AuthenticodePublicado -Directorio $dirExcepcion -Version '9.9.9' -PermitirSinAuthenticode -MotivoSinAuthenticode 'prueba controlada de la excepción'
+            $rechazado = $false
+            try {
+                Test-AuthenticodePublicado -Directorio $dir -Version '9.9.9' -PermitirSinAuthenticode -MotivoSinAuthenticode 'no debe aceptar archivos inválidos'
+            } catch {
+                $rechazado = $true
+            }
+            if (-not $rechazado) {
+                throw 'la excepción Authenticode aceptó un archivo que no es un PE sin firma'
+            }
+            Write-Host '  archivo inválido: rechazado incluso con excepción Authenticode'
+        }
+        Write-Host '  binarios sin Authenticode: aceptados solo con excepción explícita'
     }
 
     Write-Host 'OK: el verificador de publicación rechaza manifiestos y assets que no coinciden'
