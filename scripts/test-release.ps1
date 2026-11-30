@@ -19,7 +19,7 @@ foreach ($nombre in @('Get-WorkspaceVersion', 'Get-Signmanifest', 'Test-BaseUrlP
     Invoke-Expression $funcion.Extent.Text
 }
 
-$dir = Join-Path $env:TEMP ("orus-release-test-" + [guid]::NewGuid().ToString('N'))
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) ("orus-release-test-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
     $version = Get-WorkspaceVersion
