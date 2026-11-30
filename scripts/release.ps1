@@ -88,7 +88,12 @@ function Test-VersionDelArbolLinux {
     if (-not (Get-Command tar -ErrorAction SilentlyContinue)) {
         throw 'No hay tar para leer VERSION.txt del tar.gz; no se publica el manifiesto'
     }
-    $contenido = (@(& tar -xOf $Archivo VERSION.txt 2>$null) -join "`n").Trim()
+    # El paquete se arma con `-C carpeta .`, así que el miembro puede llamarse
+    # `./VERSION.txt` (GNU tar en Linux) o `VERSION.txt` (bsdtar en Windows).
+    $contenido = (@(& tar -xOf $Archivo './VERSION.txt' 2>$null) -join "`n").Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrEmpty($contenido)) {
+        $contenido = (@(& tar -xOf $Archivo 'VERSION.txt' 2>$null) -join "`n").Trim()
+    }
     if ($LASTEXITCODE -ne 0 -or $contenido -ne $Esperada) {
         throw "VERSION.txt del tar.gz dice '$contenido'; el manifiesto dice $Esperada; no se publica"
     }
