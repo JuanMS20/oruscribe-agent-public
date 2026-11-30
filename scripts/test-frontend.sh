@@ -8,6 +8,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 node --test frontend/tests/*.test.mjs
+node scripts/check-frontend-imports.mjs
 
 while IFS= read -r -d '' modulo; do
   node --input-type=module --check < "$modulo"

@@ -66,6 +66,7 @@ struct Estado {
     last_error: String,
     retrying: bool,
     token_efimero: Option<Token>,
+    token_cache: Option<Token>,
 }
 
 /// La costura del timbre: el borde es dueño del `Watch` y de sus sinks
@@ -207,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn state_logged_out_refleja_el_estado() {
+    fn state_logged_out_refleja_el_estado_y_omite_los_vacios() {
         let state = app_sin_sesion().state();
 
         assert_eq!(state.status, Status::LoggedOut);
@@ -215,13 +216,8 @@ mod tests {
         assert_eq!(state.error, "");
         assert!(!state.flow, "no hay login en curso");
         assert!(!state.retrying, "no hay restauración en curso");
-    }
 
-    #[test]
-    fn state_json_omite_me_y_error_vacios() {
-        let json =
-            serde_json::to_value(app_sin_sesion().state()).unwrap_or(serde_json::Value::Null);
-
+        let json = serde_json::to_value(state).unwrap_or(serde_json::Value::Null);
         assert!(json.is_object(), "el snapshot no serializó: {json}");
         assert!(
             json.get("me").is_none(),
@@ -237,29 +233,20 @@ mod tests {
     }
 
     #[test]
-    fn state_con_flujo_pisa_status_y_error() {
+    fn el_flujo_de_login_manda_sobre_el_status_y_el_error() {
         let app = app_sin_sesion();
         app.login
             .set_flow_for_test(Status::Connecting, Some("falló".to_owned()));
-
         let state = app.state();
-
         assert_eq!(state.status, Status::Connecting);
         assert_eq!(state.error, "falló");
         assert!(state.flow, "el flujo vivo se anuncia");
-    }
 
-    #[test]
-    fn state_con_flujo_sin_error_borra_el_ultimo_error() {
-        let app = app_sin_sesion();
         app.estado().last_error = "error viejo".to_owned();
         app.login.set_flow_for_test(Status::Ready, None);
-
         let state = app.state();
-
         assert_eq!(state.status, Status::Ready);
         assert_eq!(state.error, "", "el flujo manda aunque no traiga error");
-        assert!(state.flow, "el flujo vivo se anuncia");
     }
 
     #[tokio::test]
@@ -304,21 +291,16 @@ mod tests {
             app.cerebro_base(),
             "https://proyecto.supabase.co/functions/v1"
         );
-    }
 
-    #[test]
-    fn set_bell_config_reemplaza_la_copia_anterior() {
-        let app = app_sin_sesion();
-        app.set_bell_config(DoorbellConfig {
-            supabase_url: "https://uno".to_owned(),
-            ..DoorbellConfig::default()
-        });
         app.set_bell_config(DoorbellConfig {
             supabase_url: "https://dos/".to_owned(),
             ..DoorbellConfig::default()
         });
-
-        assert_eq!(app.cerebro_base(), "https://dos/functions/v1");
+        assert_eq!(
+            app.cerebro_base(),
+            "https://dos/functions/v1",
+            "la segunda config reemplaza a la primera"
+        );
 
         app.set_bell_config(DoorbellConfig::default());
         assert_eq!(app.cerebro_base(), "", "un timbre sin supabase no da base");

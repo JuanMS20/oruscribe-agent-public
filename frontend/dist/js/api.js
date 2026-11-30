@@ -1,6 +1,6 @@
 // Cliente HTTP local con plazos, paginación y manejo uniforme de errores.
 import { T } from "./i18n.js";
-import { migaUI, reportarError } from "./dom.js";
+import { $, migaUI, reportarError } from "./dom.js";
 import { plazoInicioSesion } from "./estados.mjs";
 
 export const API_TIMEOUT_MS = 40000;
@@ -64,4 +64,55 @@ export function paginaDe(cuerpo) {
     next_offset: (cuerpo && cuerpo.next_offset) || 0,
     total: (cuerpo && cuerpo.total) || 0
   };
+}
+
+function pedirCarpetaManual() {
+  const modal = $("#foldermodal");
+  const input = $("#fld-path");
+  const ok = $("#fld-send");
+  const cancel = $("#fld-cancel");
+  const close = $("#fld-close");
+  const status = $("#fld-status");
+  if (!modal || !input || !ok) return Promise.resolve("");
+  input.value = "";
+  if (status) status.textContent = "";
+  modal.classList.add("on");
+  setTimeout(() => input.focus(), 20);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      modal.classList.remove("on");
+      ok.onclick = null;
+      if (cancel) cancel.onclick = null;
+      if (close) close.onclick = null;
+      modal.removeEventListener("mousedown", onBackdrop);
+      input.removeEventListener("keydown", onKey);
+      resolve(String(val || "").trim());
+    };
+    const onBackdrop = (e) => { if (e.target === modal) finish(""); };
+    const onKey = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish(input.value); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(""); }
+    };
+    ok.onclick = () => finish(input.value);
+    if (cancel) cancel.onclick = () => finish("");
+    if (close) close.onclick = () => finish("");
+    modal.addEventListener("mousedown", onBackdrop);
+    input.addEventListener("keydown", onKey);
+  });
+}
+
+export async function pickFolderPath() {
+  try {
+    const r = await api("/api/agent/pick-folder", { method: "POST", timeout: LONG_ACTION_TIMEOUT_MS });
+    return (r && r.path) || "";
+  } catch (err) {
+    if (err.status !== 400) throw err;
+    const escrita = await pedirCarpetaManual();
+    if (!escrita) return "";
+    const r = await api("/api/agent/pick-folder", { method: "POST", body: JSON.stringify({ path: escrita }) });
+    return (r && r.path) || "";
+  }
 }

@@ -32,7 +32,7 @@ export const S = {
   taskFilter: "open", taskQuery: "", goalDetail: null, known: [], decisionQuery: "",
   capture: { folder: "", since: "", scanning: false, checked: {} }, digest: null, myContext: null,
   periods: null, periodsAt: 0, periodFilter: "",
-  agent: null, agentEdit: false, agentSetupShown: false, agentFormReady: false, agentSince: 0, agentOpen: new Set(), agentLogHtml: "", convs: null, agentFolders: [], agentDocs: [], agentImages: [], agentMic: null, agentSpeak: null, voice: null, settings: null
+  agent: null, agentEdit: false, agentSetupShown: false, agentFormReady: false, agentSince: 0, agentOpen: new Set(), agentLogHtml: "", agentLogSig: "", convs: null, agentFolders: [], agentDocs: [], agentImages: [], agentMic: null, agentSpeak: null, voice: null, settings: null
 };
 
 export function knownPeople() {
@@ -141,4 +141,22 @@ export const faceInner = (name, raw) => {
 export function invalidateTaskCache() {
   S.trackTasks = null;
   S.trackAt = 0;
+}
+
+// Un lote de cargas (arranque, refresco, sondeo) marca su pintado y el
+// navegador pinta una sola vez al final del cuadro en vez de una vez por loader.
+let pintadoPendiente = 0;
+const pintoresPendientes = new Set();
+const programarPintado = typeof requestAnimationFrame === "function"
+  ? (fn) => requestAnimationFrame(fn)
+  : (fn) => setTimeout(fn, 0);
+export function pintarDiferido(pintar) {
+  if (typeof pintar === "function") pintoresPendientes.add(pintar);
+  if (pintadoPendiente) return;
+  pintadoPendiente = programarPintado(() => {
+    pintadoPendiente = 0;
+    const pendientes = [...pintoresPendientes];
+    pintoresPendientes.clear();
+    for (const fn of pendientes) fn();
+  });
 }

@@ -40,11 +40,13 @@ struct Interior {
     ocupado: bool,
     fresca: Option<Instant>,
     ultimo_intento: Option<Instant>,
+    ultimo_error: Option<String>,
 }
 
 /// La caché de fotos de la organización actual.
 pub(crate) struct Avatares {
     interior: Mutex<Interior>,
+    cliente: Option<reqwest::Client>,
 }
 
 impl Default for Avatares {
@@ -57,6 +59,9 @@ impl Avatares {
     pub(crate) fn new() -> Self {
         Self {
             interior: Mutex::new(Interior::default()),
+            // Perezoso: `pedir` construye uno si no hay reutilizable y solo se
+            // refrescan fotos tras iniciar sesión.
+            cliente: None,
         }
     }
 
@@ -110,17 +115,18 @@ impl Avatares {
         }
         interior.ocupado = true;
         interior.ultimo_intento = Some(Instant::now());
-        let (este, org, base, anon, token) = (
+        let (este, org, base, anon, token, cliente) = (
             Arc::clone(self),
             org.to_owned(),
             base.to_owned(),
             anon.to_owned(),
             token.to_owned(),
+            self.cliente.clone(),
         );
         tokio::spawn(async move {
-            match pedir(&base, &anon, &token, &org).await {
+            match pedir(cliente.as_ref(), &base, &anon, &token, &org).await {
                 Ok(urls) => este.aplicar(&org, urls),
-                Err(_) => este.liberar(),
+                Err(error) => este.liberar(error),
             }
         });
         interior.urls.clone()
@@ -131,6 +137,7 @@ impl Avatares {
     fn aplicar(&self, org: &str, urls: HashMap<String, String>) {
         let mut interior = lock(&self.interior);
         interior.ocupado = false;
+        interior.ultimo_error = None;
         if interior.org != org || urls.is_empty() {
             return;
         }
@@ -141,8 +148,14 @@ impl Avatares {
     }
 
     /// Un fallo de red conserva las caras que ya estaban.
-    fn liberar(&self) {
-        lock(&self.interior).ocupado = false;
+    fn liberar(&self, error: String) {
+        let mut interior = lock(&self.interior);
+        interior.ocupado = false;
+        interior.ultimo_error = Some(error);
+    }
+
+    pub(crate) fn cargados(&self) -> usize {
+        lock(&self.interior).urls.len()
     }
 }
 
@@ -189,23 +202,39 @@ pub fn con_avatar<T: ConFoto + ?Sized>(quien: &mut T, urls: &HashMap<String, Str
 /// `GET {base}/rest/v1/users?select=id,avatar_url&organization_id=eq.<org>`
 /// con el JWT de la sesión y la llave anónima.
 async fn pedir(
+    cliente_reusable: Option<&reqwest::Client>,
     base: &str,
     anon: &str,
     token: &str,
     org: &str,
 ) -> Result<HashMap<String, String>, String> {
-    let url = format!(
-        "{}/rest/v1/users?select=id,avatar_url&organization_id=eq.{}",
-        base.trim_end_matches('/'),
-        org
-    );
-    let cliente = reqwest::Client::builder()
-        .timeout(TIMEOUT_PETICION)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())?;
+    let mut url = reqwest::Url::parse(base.trim()).map_err(|e| e.to_string())?;
+    let esquema_seguro =
+        url.scheme() == "https" || (url.scheme() == "http" && es_loopback_avatar(&url));
+    if !esquema_seguro {
+        return Err("la dirección de avatares debe usar https salvo loopback".to_owned());
+    }
+    let ruta_base = url.path().trim_end_matches('/');
+    url.set_path(&format!("{ruta_base}/rest/v1/users"));
+    url.set_query(None);
+    url.query_pairs_mut()
+        .append_pair("select", "id,avatar_url")
+        .append_pair("organization_id", &format!("eq.{org}"));
+
+    let cliente_propio;
+    let cliente = match cliente_reusable {
+        Some(cliente) => cliente,
+        None => {
+            cliente_propio = reqwest::Client::builder()
+                .timeout(TIMEOUT_PETICION)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| error.to_string())?;
+            &cliente_propio
+        }
+    };
     let respuesta = cliente
-        .get(&url)
+        .get(url)
         .bearer_auth(token)
         .header("apikey", anon)
         .send()
@@ -238,6 +267,19 @@ async fn pedir(
         .filter(|fila| !fila.avatar_url.is_empty())
         .map(|fila| (fila.id, fila.avatar_url))
         .collect())
+}
+
+fn es_loopback_avatar(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// `avatars.json` en la carpeta de datos.
@@ -290,6 +332,32 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
+    /// Un servidor de una sola respuesta, para no depender de otro crate.
+    async fn servidor_una_vez(
+        cuerpo: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<u32>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut visitas = 0u32;
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let respuesta = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    cuerpo.len(),
+                    cuerpo
+                );
+                let _ = socket.write_all(respuesta.as_bytes()).await;
+                visitas += 1;
+            }
+            let _ = tx.send(visitas);
+        });
+        (format!("http://{dir}"), rx)
+    }
+
     #[test]
     #[serial]
     fn disco_se_guarda_y_filtra_por_organizacion() {
@@ -298,8 +366,17 @@ mod tests {
         temp_env::with_var("ORUSCRIBE_DATA_DIR", Some(ruta.as_str()), || {
             let mut urls = HashMap::new();
             urls.insert("u1".to_owned(), "https://ejemplo/1.png".to_owned());
-            guardar_disco("org-a", &urls).expect("guardar");
 
+            // Lo que llega tarde para otra org no entra en la caché.
+            let avatares = Arc::new(Avatares::new());
+            avatares.mapa("org-a", "", "", "");
+            avatares.aplicar("org-b", urls.clone());
+            assert!(
+                avatares.mapa("org-a", "", "", "").is_empty(),
+                "lo que llegó tarde de otra org no entra"
+            );
+
+            guardar_disco("org-a", &urls).expect("guardar");
             let (_, leidas) = leer_disco("org-a").expect("leer la misma org");
             assert_eq!(
                 leidas.get("u1").map(|v| v.as_str()),
@@ -310,20 +387,6 @@ mod tests {
                 "las caras de otra org no se mezclan"
             );
         });
-    }
-
-    #[test]
-    #[serial]
-    fn aplicar_descarta_otra_organizacion() {
-        let avatares = Arc::new(Avatares::new());
-        avatares.mapa("org-a", "", "", "");
-        let mut urls = HashMap::new();
-        urls.insert("u1".to_owned(), "https://ejemplo/1.png".to_owned());
-        avatares.aplicar("org-b", urls);
-        assert!(
-            avatares.mapa("org-a", "", "", "").is_empty(),
-            "lo que llegó tarde de otra org no entra"
-        );
     }
 
     #[test]
@@ -364,44 +427,24 @@ mod tests {
         });
     }
 
-    /// Un servidor de una sola respuesta, para no depender de otro crate.
-    async fn servidor_una_vez(
-        cuerpo: &'static str,
-    ) -> (String, tokio::sync::oneshot::Receiver<u32>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dir = listener.local_addr().unwrap().to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let mut visitas = 0u32;
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buffer = [0u8; 4096];
-                let _ = socket.read(&mut buffer).await;
-                let respuesta = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    cuerpo.len(),
-                    cuerpo
-                );
-                let _ = socket.write_all(respuesta.as_bytes()).await;
-                visitas += 1;
-            }
-            let _ = tx.send(visitas);
-        });
-        (format!("http://{dir}"), rx)
-    }
-
     #[tokio::test]
-    async fn pedir_descarta_filas_sin_foto() {
+    async fn pedir_descarta_filas_sin_foto_y_rechaza_http_fuera_de_loopback() {
         let (base, _visitas) = servidor_una_vez(
             r#"[{"id":"u1","avatar_url":"https://ejemplo/1.png"},{"id":"u2","avatar_url":""}]"#,
         )
         .await;
-        let urls = pedir(&base, "anon", "a.b.c", "org").await.expect("pedir");
+        let urls = pedir(None, &base, "anon", "a.b.c", "org")
+            .await
+            .expect("pedir");
         assert_eq!(urls.len(), 1, "la fila sin foto no entra: {urls:?}");
         assert_eq!(
             urls.get("u1").map(|v| v.as_str()),
             Some("https://ejemplo/1.png")
         );
+        let error = pedir(None, "http://ejemplo.com", "anon", "a.b.c", "org&evil=1")
+            .await
+            .expect_err("http fuera de loopback debe rechazarse");
+        assert!(error.contains("https"), "{error}");
     }
 
     #[tokio::test]
@@ -417,15 +460,13 @@ mod tests {
             let urls = avatares.mapa("org", &base, "anon", "syn_secreto");
             assert!(urls.is_empty());
             // El canal avisa cuando alguien consultó: esperar con plazo
-            // demuestra que no llegó nada, no que todavía no había
-            // llegado (issue #98: el try_recv inmediato no puede fallar).
+            // demuestra que no llegó nada (#98; el try_recv inmediato no vale).
             let llego = tokio::time::timeout(Duration::from_millis(500), &mut visitas).await;
             assert!(
                 llego.is_err(),
                 "nadie debía consultar: el token del MCP no es un JWT"
             );
-            // Control positivo: con un JWT la consulta sí sale y el mismo
-            // canal la ve; sin él, el plazo de arriba podría ser vacuo.
+            // Control positivo: con un JWT la consulta sí sale.
             let urls = avatares.mapa("org", &base, "anon", "a.b.c");
             assert!(urls.is_empty());
             let vistas = tokio::time::timeout(Duration::from_secs(5), &mut visitas)

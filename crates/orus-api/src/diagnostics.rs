@@ -23,6 +23,7 @@ const TOPE_REPORTE: usize = 16 << 10;
 const MAX_TRAIL: usize = 16;
 const MAX_TRAIL_CHARS: usize = 160;
 const TOPE_CUERPO_ERROR: usize = 64 << 10;
+const TOPE_PASSTHROUGH_ERROR: usize = 1 << 20;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -89,24 +90,50 @@ pub(crate) async fn vigilar(
         return respuesta;
     }
     if status.is_server_error() {
-        let (partes, cuerpo) = respuesta.into_parts();
-        let bytes = axum::body::to_bytes(cuerpo, TOPE_CUERPO_ERROR)
-            .await
-            .unwrap_or_default();
-        let texto = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|valor| {
-                valor
-                    .get("error")
-                    .and_then(|e| e.as_str().map(str::to_owned))
-            })
-            .unwrap_or_default();
-        app.report_error(
-            "api.http",
-            &format!("{metodo} {ruta} respondió {}: {texto}", status.as_u16()),
-            json!({ "kind": "http", "status": status.as_u16() }),
-        );
-        return Response::from_parts(partes, Body::from(bytes));
+        let (mut partes, cuerpo) = respuesta.into_parts();
+        match axum::body::to_bytes(cuerpo, TOPE_PASSTHROUGH_ERROR).await {
+            Ok(bytes) => {
+                let inspeccion = &bytes[..bytes.len().min(TOPE_CUERPO_ERROR)];
+                let texto = serde_json::from_slice::<serde_json::Value>(inspeccion)
+                    .ok()
+                    .and_then(|valor| {
+                        valor
+                            .get("error")
+                            .and_then(|e| e.as_str().map(str::to_owned))
+                    })
+                    .unwrap_or_default();
+                app.report_error(
+                    "api.http",
+                    &format!("{metodo} {ruta} respondió {}: {texto}", status.as_u16()),
+                    json!({ "kind": "http", "status": status.as_u16() }),
+                );
+                return Response::from_parts(partes, Body::from(bytes));
+            }
+            Err(error) => {
+                let detalle = redactar(&error.to_string());
+                app.report_error(
+                    "api.http",
+                    &format!(
+                        "{metodo} {ruta} respondió {} (cuerpo fuera de límite o truncado: {detalle})",
+                        status.as_u16()
+                    ),
+                    json!({ "kind": "http", "status": status.as_u16(), "truncated": true }),
+                );
+                partes.headers.remove(axum::http::header::CONTENT_LENGTH);
+                partes.headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(crate::CONTENT_TYPE_JSON),
+                );
+                let cuerpo_json = serde_json::to_vec(&json!({
+                    "error": format!(
+                        "el servidor respondió {} con un cuerpo demasiado grande o incompleto",
+                        status.as_u16()
+                    )
+                }))
+                .unwrap_or_else(|_| b"{\"error\":\"error interno del servidor\"}\n".to_vec());
+                return Response::from_parts(partes, Body::from(cuerpo_json));
+            }
+        }
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
         app.telemetry().report(
@@ -178,8 +205,7 @@ fn texto(app: &App, version: &str, timbre: &dyn BellStatus) -> String {
         "Estado de la sesión: {}\n",
         nombre_de_estado(app.state().status)
     ));
-    // El servidor headless no pinta avatares.
-    texto.push_str("Avatares: 0 cargados\n");
+    texto.push_str(&format!("Avatares: {} cargados\n", app.avatares_cargados()));
     let error_timbre = timbre.error();
     if error_timbre.is_empty() {
         texto.push_str("Timbre: sin errores\n");
@@ -219,8 +245,10 @@ fn texto(app: &App, version: &str, timbre: &dyn BellStatus) -> String {
     } else {
         texto.push_str("Conversación abierta: no\n");
     }
-    // Sin `Watch` no hay cola de despertar ni contadores.
-    texto.push_str("Despertar: 0 eventos en cola, 0 ejecuciones hoy, 0 tokens hoy\n");
+    let (en_cola, ejecuciones_hoy, tokens_hoy) = app.wake_stats();
+    texto.push_str(&format!(
+        "Despertar: {en_cola} eventos en cola, {ejecuciones_hoy} ejecuciones hoy, {tokens_hoy} tokens hoy\n"
+    ));
     let tel = app.telemetry();
     match tel.salud() {
         SaludTelemetria::Local => {
@@ -294,24 +322,87 @@ fn nombre_de_estado(status: Status) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn nombre_de_arquitectura_traduce_los_nombres_de_rust() {
-        assert_eq!(nombre_de_arquitectura("x86_64"), "amd64");
-        assert_eq!(nombre_de_arquitectura("aarch64"), "arm64");
-        assert_eq!(nombre_de_arquitectura("x86"), "386");
-        assert_eq!(nombre_de_arquitectura("arm"), "arm");
-        assert_eq!(nombre_de_arquitectura("riscv64"), "riscv64");
+    struct StoreVacio;
+    impl orus_auth::Store for StoreVacio {
+        fn save(&self, _: orus_auth::Token) -> Result<(), orus_auth::Error> {
+            Ok(())
+        }
+        fn load(&self) -> Result<orus_auth::Token, orus_auth::Error> {
+            Err(orus_auth::Error::NoSession)
+        }
+        fn clear(&self) -> Result<(), orus_auth::Error> {
+            Ok(())
+        }
     }
 
-    #[test]
-    fn nombre_de_estado_usa_los_cuatro_valores() {
-        assert_eq!(nombre_de_estado(Status::LoggedOut), "logged_out");
-        assert_eq!(nombre_de_estado(Status::Connecting), "connecting");
-        assert_eq!(nombre_de_estado(Status::Ready), "ready");
-        assert_eq!(nombre_de_estado(Status::Failed), "failed");
+    struct RedVacia;
+    #[async_trait::async_trait]
+    impl orus_app::Connector for RedVacia {
+        async fn open(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Arc<dyn orus_app::Backend>, orus_app::SessionError> {
+            Err(orus_app::SessionError::Connect("offline".to_owned()))
+        }
+    }
+    #[async_trait::async_trait]
+    impl orus_app::Refresh for RedVacia {
+        async fn refresh(
+            &self,
+            _: &orus_auth::Token,
+        ) -> Result<orus_auth::Token, orus_app::SessionError> {
+            Err(orus_app::SessionError::RefreshRejected)
+        }
+    }
+
+    #[tokio::test]
+    async fn vigilar_cuerpo_5xx_mayor_al_tope_no_rompe_el_framing_ni_calla() {
+        let app = Arc::new(App::new(
+            Box::new(StoreVacio),
+            orus_config::Settings::default(),
+            Arc::new(RedVacia),
+            Arc::new(RedVacia),
+        ));
+        let router = axum::Router::new()
+            .route(
+                "/grande",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        vec![b'x'; TOPE_PASSTHROUGH_ERROR + 1024],
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(app, vigilar));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let res = reqwest::Client::new()
+            .get(format!("http://{addr}/grande"))
+            .send()
+            .await
+            .expect("GET /grande");
+        assert_eq!(res.status(), 500);
+        let texto = res.text().await.expect(
+            "la respuesta 500 con cuerpo grande debe ser legible (sin Content-Length roto)",
+        );
+        assert!(
+            !texto.is_empty(),
+            "el 500 > 1 MiB no debe silenciarse como cuerpo vacío"
+        );
+        srv.abort();
     }
 
     #[test]

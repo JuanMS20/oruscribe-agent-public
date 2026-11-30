@@ -194,27 +194,6 @@ mod tests {
 
     use super::PROMPT_RESUMEN;
 
-    #[tokio::test]
-    async fn no_vuelve_a_resumir_un_resumen_previo() {
-        let proveedor = Arc::new(PedidosFalsos::default());
-        let mut runner = Runner::new(como_proveedor(&proveedor), "m");
-        runner.max_chars = 400;
-
-        let mut historial = vec![mensaje("system", "Resumen de lo anterior:\nlo que pasó")];
-        historial.extend(historial_largo(6));
-        assert_eq!(historial.len(), 13);
-
-        let (_, resultado) = runner.run(&historial, &CancelToken::new()).await;
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        let pedidos = proveedor.pedidos();
-        assert_eq!(
-            pedidos.len(),
-            1,
-            "resumir el resumen gasta una petición por paso"
-        );
-        assert!(!pide_resumen(&pedidos[0]));
-    }
-
     /// Proveedor falso que contesta el resumen cuando ve su mensaje `system`
     /// exacto y guarda cada petición.
     #[derive(Default)]
@@ -371,36 +350,50 @@ mod tests {
         assert_eq!(proveedor.pedidos().len(), 1, "solo se paga el resumen");
     }
 
+    /// Sin historial viejo o con la conversación dentro del presupuesto no se
+    /// pide un resumen que nadie necesita.
     #[tokio::test]
     async fn no_compacta_cuando_la_conversacion_cabe() {
-        let proveedor = Arc::new(PedidosFalsos::default());
-        let mut runner = Runner::new(como_proveedor(&proveedor), "m");
-        runner.max_chars = 100_000;
+        for (nombre, historial, max_chars) in [
+            ("conversación corta", historial_largo(3), 100_000),
+            ("doce mensajes", historial_largo(6), 400),
+        ] {
+            assert_eq!(historial.len(), if max_chars == 100_000 { 6 } else { 12 });
+            let proveedor = Arc::new(PedidosFalsos::default());
+            let mut runner = Runner::new(como_proveedor(&proveedor), "m");
+            runner.max_chars = max_chars;
 
-        let (_, resultado) = runner.run(&historial_largo(3), &CancelToken::new()).await;
+            let (_, resultado) = runner.run(&historial, &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        let pedidos = proveedor.pedidos();
-        assert_eq!(pedidos.len(), 1, "pidió un resumen sin necesidad");
-        assert!(!pide_resumen(&pedidos[0]), "no debía pedir el resumen");
+            assert!(resultado.is_ok(), "{nombre}: Run falló: {resultado:?}");
+            let pedidos = proveedor.pedidos();
+            assert_eq!(pedidos.len(), 1, "{nombre}: no hay nada viejo que resumir");
+            assert!(
+                !pide_resumen(&pedidos[0]),
+                "{nombre}: pidió un resumen de más"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn si_el_resumen_falla_se_recorta_sin_perder_la_llamada_de_la_herramienta() {
-        let proveedor = Arc::new(PedidosFalsos::que_falla_el_resumen());
+    async fn no_vuelve_a_resumir_un_resumen_previo() {
+        let proveedor = Arc::new(PedidosFalsos::default());
         let mut runner = Runner::new(como_proveedor(&proveedor), "m");
         runner.max_chars = 400;
 
-        let mut historial = historial_largo(10);
-        historial.extend(grupo_de_herramienta());
-        historial.extend(historial_largo(4));
+        let mut historial = vec![mensaje("system", "Resumen de lo anterior:\nlo que pasó")];
+        historial.extend(historial_largo(6));
+        assert_eq!(historial.len(), 13);
 
         let (_, resultado) = runner.run(&historial, &CancelToken::new()).await;
-
         assert!(resultado.is_ok(), "Run falló: {resultado:?}");
         let pedidos = proveedor.pedidos();
-        assert_eq!(pedidos.len(), 2, "quería el resumen fallido y la respuesta");
-        sin_huerfanos(&pedidos[1]);
+        assert_eq!(
+            pedidos.len(),
+            1,
+            "resumir el resumen gasta una petición por paso"
+        );
+        assert!(!pide_resumen(&pedidos[0]));
     }
 
     /// Con 13 mensajes el presupuesto también se mira: dos lecturas grandes
@@ -430,23 +423,22 @@ mod tests {
         );
     }
 
-    /// Con 12 mensajes o menos no hay turnos viejos que cortar: el corte cae
-    /// en 0 y la compactación deja el historial intacto aunque el presupuesto
-    /// se haya pasado (issue #93, residual documentado).
     #[tokio::test]
-    async fn con_doce_mensajes_no_hay_que_cortar() {
-        let proveedor = Arc::new(PedidosFalsos::default());
+    async fn si_el_resumen_falla_se_recorta_sin_perder_la_llamada_de_la_herramienta() {
+        let proveedor = Arc::new(PedidosFalsos::que_falla_el_resumen());
         let mut runner = Runner::new(como_proveedor(&proveedor), "m");
         runner.max_chars = 400;
 
-        let historial = historial_largo(6);
-        assert_eq!(historial.len(), 12);
+        let mut historial = historial_largo(10);
+        historial.extend(grupo_de_herramienta());
+        historial.extend(historial_largo(4));
 
         let (_, resultado) = runner.run(&historial, &CancelToken::new()).await;
+
         assert!(resultado.is_ok(), "Run falló: {resultado:?}");
         let pedidos = proveedor.pedidos();
-        assert_eq!(pedidos.len(), 1, "no hay nada viejo que resumir");
-        assert!(!pide_resumen(&pedidos[0]));
+        assert_eq!(pedidos.len(), 2, "quería el resumen fallido y la respuesta");
+        sin_huerfanos(&pedidos[1]);
     }
 
     #[tokio::test]

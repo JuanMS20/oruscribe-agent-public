@@ -230,12 +230,6 @@ pub fn nombre_accion(tool: &str) -> String {
         "mark_alerts_read" => "Marcar avisos como leídos",
         "apply_work_digest" => "Aplicar una puesta al día",
         "propose_work_digest" => "Preparar una puesta al día",
-        "local_list_dir" => "Listar una carpeta",
-        "local_read_file" => "Leer un archivo",
-        "local_search_text" => "Buscar texto en archivos",
-        "local_write_file" => "Crear o editar un archivo",
-        "local_edit_file" => "Editar un archivo",
-        "local_run_command" => "Ejecutar un programa",
         _ => return tool.to_owned(),
     };
     accion.to_owned()

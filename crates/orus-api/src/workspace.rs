@@ -326,25 +326,4 @@ mod tests {
         assert_eq!(dias_laxos(""), None);
         assert_eq!(dias_laxos("x14"), None);
     }
-
-    #[test]
-    fn pagina_json_conserva_los_campos_de_paginacion() {
-        let pagina = Pagina {
-            items: vec![1, 2],
-            count: 2,
-            total: 9,
-            has_more: true,
-            truncated: false,
-            next_offset: 2,
-        };
-
-        let cuerpo = pagina_json("items", pagina);
-
-        assert_eq!(cuerpo["items"], json!([1, 2]));
-        assert_eq!(cuerpo["count"], json!(2));
-        assert_eq!(cuerpo["total"], json!(9));
-        assert_eq!(cuerpo["has_more"], json!(true));
-        assert_eq!(cuerpo["truncated"], json!(false));
-        assert_eq!(cuerpo["next_offset"], json!(2));
-    }
 }

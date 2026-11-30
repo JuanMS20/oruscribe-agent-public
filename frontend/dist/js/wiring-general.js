@@ -124,9 +124,13 @@ document.addEventListener("click", (e) => {
   const sc = e.target.closest("[data-send-comment]");
   if (sc) {
     if (sc.disabled) return;
-    const inp = document.querySelector('input[data-comment="' + sc.dataset.sendComment + '"]');
+    const tid = sc.dataset.sendComment || "";
+    const escAttr = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(tid)
+      : tid.replace(/["\\]/g, "\\$&");
+    const inp = document.querySelector('input[data-comment="' + escAttr + '"]');
     sc.disabled = true;
-    submitComment(sc.dataset.sendComment, inp ? inp.value.trim() : "").finally(() => { sc.disabled = false; });
+    submitComment(tid, inp ? inp.value.trim() : "").finally(() => { sc.disabled = false; });
     return;
   }
   const goal = e.target.closest("[data-goal]");
@@ -255,11 +259,21 @@ function refocus(sel) {
   el.focus();
   try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* selects no aceptan selección */ }
 }
-let decTimer = null;
+let decTimer = null, trTimer = null, taskTimer = null;
 document.addEventListener("input", (e) => {
   const t = e.target;
-  if (t.id === "tr-q") { S.track.q = t.value; renderTrack(); refocus("#tr-q"); }
-  else if (t.id === "task-q") { S.taskQuery = t.value; renderTasks(); refocus("#task-q"); }
+  // Los buscadores repintan su lista entera: se espera a que la persona deje
+  // de teclear en vez de rehacerla en cada tecla.
+  if (t.id === "tr-q") {
+    S.track.q = t.value;
+    clearTimeout(trTimer);
+    trTimer = setTimeout(() => { renderTrack(); refocus("#tr-q"); }, 150);
+  }
+  else if (t.id === "task-q") {
+    S.taskQuery = t.value;
+    clearTimeout(taskTimer);
+    taskTimer = setTimeout(() => { renderTasks(); refocus("#task-q"); }, 150);
+  }
   else if (t.id === "cap-folder") { S.capture.folder = t.value; }
   else if (t.id === "cap-since") { S.capture.since = t.value; }
   else if (t.id === "dec-q") {

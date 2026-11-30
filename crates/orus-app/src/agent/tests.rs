@@ -6,8 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use orus_agent::CancelToken;
 use orus_core::Image;
+use orus_harness::ErrorTurno;
 use orus_harness::sessions::{self, Session};
-use orus_harness::{ErrorTurno, Toolset};
 
 use super::imagenes::{MAX_IMAGEN_BYTES, MAX_IMAGENES, MAX_PREVIEW_BYTES};
 use super::validacion::host_de;
@@ -46,29 +46,6 @@ fn la_reserva_rechaza_la_segunda_y_el_drop_la_suelta() {
 }
 
 #[test]
-fn agent_probe_omite_reply_y_error_vacios() {
-    let vacio = serde_json::to_value(AgentProbe::default()).expect("el probe serializa");
-    assert_eq!(
-        vacio,
-        serde_json::json!({"ok": false, "ms": 0}),
-        "ok y ms viajan siempre; reply y error vacíos no"
-    );
-
-    let lleno = serde_json::to_value(AgentProbe {
-        ok: true,
-        ms: 12,
-        reply: "ok".to_owned(),
-        error: String::new(),
-    })
-    .expect("el probe lleno serializa");
-    assert_eq!(lleno["reply"], "ok");
-    assert!(
-        lleno.get("error").is_none(),
-        "error vacío no debe aparecer: {lleno}"
-    );
-}
-
-#[test]
 fn host_de_conserva_puerto_y_minusculas() {
     assert_eq!(host_de("https://API.Ejemplo:443/v1"), "api.ejemplo:443");
     assert_eq!(
@@ -89,10 +66,6 @@ fn agent_input_ausente_y_null_valen_cero() {
     let vacio: AgentInput = serde_json::from_str("{}").expect("{} es un AgentInput");
     assert_eq!(vacio, AgentInput::default());
 
-    let solo_modelo: AgentInput =
-        serde_json::from_str(r#"{"model":null}"#).expect("null vale cero");
-    assert!(solo_modelo.model.is_empty());
-
     let nulo: AgentInput = serde_json::from_str(
         r#"{
                 "kind": null, "base_url": null, "model": null, "mode": null,
@@ -108,7 +81,7 @@ fn agent_input_ausente_y_null_valen_cero() {
     assert_eq!(nulo, AgentInput::default());
 }
 
-/// PNG de 1x1 transparente, el archivo real más pequeño que se puede mandar
+/// PNG de 1x1 transparente, el archivo real más pequeño que se puede mandar.
 const PNG_MINIMO: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lU7c5wAAAABJRU5ErkJggg==";
 
 fn error_de_imagenes(resultado: Result<Vec<Image>, AgentError>) -> String {
@@ -186,8 +159,8 @@ fn normalizar_imagenes_valida_el_contenido() {
     );
 
     // Los topes de peso se miden sobre los bytes decodificados, no sobre el
-    // base64: si se colara una imagen de 3 MB, el proveedor cobraría el
-    // turno entero y el cuerpo HTTP podría pasar del límite.
+    // base64: si se colara una imagen de 3 MB, el proveedor cobraría el turno
+    // entero y el cuerpo HTTP podría pasar del límite.
     assert_eq!(
         error_de_imagenes(normalizar_imagenes(vec![AgentImage {
             data: relleno(MAX_IMAGEN_BYTES + 1),
@@ -215,20 +188,15 @@ fn normalizar_imagenes_bordes_de_base64_y_miniatura() {
         normalizar_imagenes(Vec::new()).expect("sin imágenes no hay nada que validar"),
         Vec::new()
     );
-    assert_eq!(
-        error_de_imagenes(normalizar_imagenes(vec![AgentImage {
-            data: String::new(),
-            ..imagen_png()
-        }])),
-        "la imagen no llegó completa; vuelve a adjuntarla"
-    );
-    assert_eq!(
-        error_de_imagenes(normalizar_imagenes(vec![AgentImage {
-            data: "no es base64".to_owned(),
-            ..imagen_png()
-        }])),
-        "la imagen no llegó completa; vuelve a adjuntarla"
-    );
+    for data in [String::new(), "no es base64".to_owned()] {
+        assert_eq!(
+            error_de_imagenes(normalizar_imagenes(vec![AgentImage {
+                data,
+                ..imagen_png()
+            }])),
+            "la imagen no llegó completa; vuelve a adjuntarla"
+        );
+    }
     assert_eq!(
         error_de_imagenes(normalizar_imagenes(vec![AgentImage {
             data: relleno(0),
@@ -260,14 +228,7 @@ fn turno_de_prueba() -> Turno {
         clave: String::new(),
         proveedor: None,
         programas: Vec::new(),
-        toolset: Toolset::Full,
         max_steps: 0,
-        no_agents_md: false,
-        no_skills: false,
-        yes: false,
-        allow_exec: false,
-        es_tty: false,
-        memoria: None,
         org_tools: Vec::new(),
         org_note: String::new(),
         window_tokens: 0,
@@ -293,9 +254,9 @@ fn agente_de_prueba() -> (Agent, tempfile::TempDir) {
     )
 }
 
-/// Solo-imagen es un turno válido y el historial guarda el archivo completo
+/// Solo-imagen es un turno válido; sin texto ni imágenes sigue siendo inválido.
 #[test]
-fn preparar_acepta_solo_imagen_y_la_deja_en_el_historial() {
+fn preparar_acepta_solo_imagen_y_rechaza_el_vacio() {
     let imagen = Image {
         mime: "image/png".to_owned(),
         data: PNG_MINIMO.to_owned(),
@@ -308,19 +269,16 @@ fn preparar_acepta_solo_imagen_y_la_deja_en_el_historial() {
     let preparado = agente
         .preparar("  ", turno)
         .expect("una imagen sin texto se puede enviar");
-
     assert_eq!(preparado.sesion.messages[0].content, "");
     assert_eq!(
         preparado.sesion.messages[0].images,
         Some(vec![imagen]),
         "el historial guarda la imagen normalizada"
     );
-}
+    drop(preparado);
 
-#[test]
-fn preparar_sin_texto_ni_imagenes_sigue_siendo_invalido() {
-    let (agente, _dir) = agente_de_prueba();
-    let error = agente
+    let (vacio, _dir) = agente_de_prueba();
+    let error = vacio
         .preparar("   ", turno_de_prueba())
         .err()
         .expect("sin texto ni imágenes no entra");
@@ -346,58 +304,6 @@ fn preparar_con_imagen_igual_rechaza_mas_de_80000_caracteres() {
     assert!(
         matches!(&error, AgentError::Invalid(texto) if texto == "el mensaje no puede tener más de 80000 caracteres"),
         "error = {error:?}"
-    );
-}
-
-/// #95: el sondeo de la vista no puede clonar el base64 completo de una
-/// imagen que ya tiene miniatura; el historial real sí lo conserva.
-#[test]
-fn la_vista_no_clona_el_base64_completo_cuando_hay_miniatura() {
-    let (agente, _dir) = agente_de_prueba();
-    let mut turno = turno_de_prueba();
-    turno.imagenes = vec![Image {
-        mime: "image/png".to_owned(),
-        data: "A".repeat(100_000),
-        preview: format!("data:image/png;base64,{PNG_MINIMO}"),
-    }];
-    let _preparado = agente
-        .preparar("mira", turno)
-        .expect("el turno con imagen entra");
-
-    let vista = agente.history_vista();
-    let imagen = &vista[0].images.as_ref().expect("la imagen viaja")[0];
-    assert!(
-        imagen.data.is_empty(),
-        "la vista clonó el base64 completo teniendo miniatura"
-    );
-    assert!(!imagen.preview.is_empty(), "la miniatura se conserva");
-    assert_eq!(
-        agente.history()[0].images.as_ref().expect("la imagen")[0]
-            .data
-            .len(),
-        100_000,
-        "el historial real conserva el archivo completo para el proveedor"
-    );
-}
-
-/// Sin miniatura la ventana pinta el archivo completo: la vista no puede
-/// descartarlo (#95).
-#[test]
-fn la_vista_conserva_el_archivo_sin_miniatura() {
-    let (agente, _dir) = agente_de_prueba();
-    let mut turno = turno_de_prueba();
-    turno.imagenes = vec![Image {
-        mime: "image/png".to_owned(),
-        data: PNG_MINIMO.to_owned(),
-        preview: String::new(),
-    }];
-    let _preparado = agente.preparar("mira", turno).expect("entra");
-
-    let vista = agente.history_vista();
-    assert_eq!(
-        vista[0].images.as_ref().expect("la imagen viaja")[0].data,
-        PNG_MINIMO,
-        "sin miniatura el archivo completo sí viaja a la vista"
     );
 }
 

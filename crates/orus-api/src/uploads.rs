@@ -33,15 +33,6 @@ fn error_multipart(error: axum::extract::multipart::MultipartError) -> ErrorRuta
     }
 }
 
-/// Se guarda solo el nombre base del archivo; en Windows eso también quita las barras
-/// invertidas. `Path::file_name` usa la misma regla del sistema.
-fn nombre_base(nombre: &str) -> String {
-    std::path::Path::new(nombre)
-        .file_name()
-        .map(|parte| parte.to_string_lossy().into_owned())
-        .unwrap_or_else(|| nombre.to_owned())
-}
-
 struct Archivo {
     nombre: String,
     mime: String,
@@ -115,7 +106,7 @@ async fn leer_formulario(request: Request) -> Result<Formulario, ErrorRuta> {
         if nombre == "file" && !nombre_archivo.is_empty() {
             if formulario.archivo.is_none() {
                 formulario.archivo = Some(Archivo {
-                    nombre: nombre_base(&nombre_archivo),
+                    nombre: crate::nombre_base_archivo(&nombre_archivo),
                     mime: mime
                         .filter(|valor| !valor.is_empty())
                         .unwrap_or_else(|| TIPO_POR_DEFECTO.to_owned()),

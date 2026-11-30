@@ -62,6 +62,9 @@ case "$TIER" in
     ;;
   release)
     run "todo" cargo test --workspace --locked
+    # Las pruebas #[ignore] son las caras (~9 s de reintentos reales): fuera del
+    # camino rápido, obligatorias antes de publicar.
+    run "ignoradas de arranque" cargo test --workspace --locked --test arranque -- --ignored
     run "build release" cargo build --release --locked -p orus-shell
     smoke
     ;;

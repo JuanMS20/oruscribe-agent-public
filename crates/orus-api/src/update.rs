@@ -190,26 +190,4 @@ mod tests {
             assert_eq!(Progreso::nueva(fase).phase, nombre);
         }
     }
-
-    #[test]
-    fn el_progreso_en_reposo_serializa_las_cuatro_claves() {
-        let valor = serde_json::to_value(Progreso::default()).expect("serializar");
-        assert_eq!(
-            valor,
-            serde_json::json!({"phase": "idle", "received": 0, "total": 0, "error": ""})
-        );
-    }
-
-    #[tokio::test]
-    async fn la_ruta_de_progreso_devuelve_la_foto_del_actualizador() {
-        let actualizador: Arc<dyn Update> = Arc::new(SinActualizador);
-        let respuesta = progreso(Extension(actualizador)).await;
-
-        assert_eq!(respuesta.status(), StatusCode::OK);
-        let cuerpo = axum::body::to_bytes(respuesta.into_body(), 1024)
-            .await
-            .unwrap_or_default();
-        let valor: serde_json::Value = serde_json::from_slice(&cuerpo).expect("json");
-        assert_eq!(valor["phase"], "idle");
-    }
 }

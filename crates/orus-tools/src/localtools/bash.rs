@@ -36,6 +36,12 @@ const CONFIG_UNIX: &[&str] = &[
 
 #[cfg(windows)]
 const CONFIG_WINDOWS: &[&str] = &[
+    "SystemDrive",
+    "COMSPEC",
+    "ProgramData",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
     "XDG_CONFIG_HOME",
     "SSH_AUTH_SOCK",
     "GIT_CONFIG_GLOBAL",
@@ -99,6 +105,7 @@ fn validar_programas_con(
         permitidos: permitidos.clone(),
     };
     for segmento in segmentos(command) {
+        validar_redirecciones(set, segmento, cwd)?;
         let palabras = palabras(segmento);
         let mut indice = 0;
         while palabras
@@ -115,6 +122,11 @@ fn validar_programas_con(
         }
         if super::comando::comprobar_lista(set, programa, cwd).is_err() {
             return Err(rechazar(programa));
+        }
+        if let Some(envuelto) = programa_envuelto(&palabras[indice..])
+            && super::comando::comprobar_lista(set, envuelto, cwd).is_err()
+        {
+            return Err(rechazar(envuelto));
         }
         for indice in 1..palabras.len() {
             if let Some(interno) = programa_interno(&palabras, indice)
@@ -162,9 +174,257 @@ fn expansion_no_validable(command: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum ModoRedir {
+    Lectura,
+    Escritura,
+}
+
+fn validar_redirecciones(set: &Set, segmento: &str, cwd: &Path) -> Result<(), Error> {
+    let bytes = segmento.as_bytes();
+    let mut i = 0;
+    let mut comilla = 0u8;
+    let mut escape = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if comilla == b'\'' {
+            if c == b'\'' {
+                comilla = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if comilla == b'"' {
+            if c == b'"' {
+                comilla = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            comilla = c;
+            i += 1;
+            continue;
+        }
+        if c == b'&' && bytes.get(i + 1) == Some(&b'>') {
+            let paso = if bytes.get(i + 2) == Some(&b'>') {
+                3
+            } else {
+                2
+            };
+            i = comprobar_objetivo_redir(
+                set,
+                segmento,
+                i + paso,
+                cwd,
+                ModoRedir::Escritura,
+                false,
+            )?;
+            continue;
+        }
+        if c == b'>' || c == b'<' {
+            let siguiente = bytes.get(i + 1).copied();
+            if c == b'<' && siguiente == Some(b'<') {
+                let paso = if matches!(bytes.get(i + 2), Some(b'<' | b'-')) {
+                    3
+                } else {
+                    2
+                };
+                let (_, _, sig) = leer_objetivo_redir(segmento, i + paso);
+                i = sig;
+                continue;
+            }
+            let (modo, paso, acepta_fd) = match (c, siguiente) {
+                (b'<', Some(b'>')) => (ModoRedir::Escritura, 2, false),
+                (b'<', Some(b'&')) => (ModoRedir::Lectura, 2, true),
+                (b'<', _) => (ModoRedir::Lectura, 1, false),
+                (b'>', Some(b'>' | b'|')) => (ModoRedir::Escritura, 2, false),
+                (b'>', Some(b'&')) => (ModoRedir::Escritura, 2, true),
+                (b'>', _) => (ModoRedir::Escritura, 1, false),
+                _ => unreachable!(),
+            };
+            i = comprobar_objetivo_redir(set, segmento, i + paso, cwd, modo, acepta_fd)?;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn comprobar_objetivo_redir(
+    set: &Set,
+    segmento: &str,
+    desde: usize,
+    cwd: &Path,
+    modo: ModoRedir,
+    acepta_fd: bool,
+) -> Result<usize, Error> {
+    let (objetivo, expansion, sig) = leer_objetivo_redir(segmento, desde);
+    if expansion {
+        return Err(Error::Fuera);
+    }
+    if objetivo.is_empty() {
+        return Err(Error::FaltaRuta);
+    }
+    if acepta_fd && (objetivo == "-" || objetivo.bytes().all(|b| b.is_ascii_digit())) {
+        return Ok(sig);
+    }
+    if es_dispositivo_nulo_redir(&objetivo) {
+        return Ok(sig);
+    }
+    let ruta = normalizar_ruta_redir(&objetivo)?;
+    let candidato = if Path::new(&ruta).is_absolute() {
+        ruta
+    } else {
+        cwd.join(&ruta).to_string_lossy().into_owned()
+    };
+    match modo {
+        ModoRedir::Escritura => set.resolve(&candidato)?,
+        ModoRedir::Lectura => set.resolve_lectura(&candidato)?,
+    };
+    Ok(sig)
+}
+
+fn leer_objetivo_redir(segmento: &str, mut i: usize) -> (String, bool, usize) {
+    let bytes = segmento.as_bytes();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let mut salida = String::new();
+    let mut expansion = false;
+    let mut comilla = 0u8;
+    let mut inicio = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comilla == b'\'' {
+            if b == b'\'' {
+                comilla = 0;
+            } else {
+                let rest = &segmento[i..];
+                let ch = rest.chars().next().unwrap_or('\0');
+                salida.push(ch);
+                i += ch.len_utf8();
+                inicio = false;
+                continue;
+            }
+            i += 1;
+            inicio = false;
+            continue;
+        }
+        if comilla == b'"' {
+            if b == b'"' {
+                comilla = 0;
+                i += 1;
+                inicio = false;
+                continue;
+            }
+            if b == b'\\'
+                && let Some(&sig) = bytes.get(i + 1)
+                && matches!(sig, b'$' | b'`' | b'"' | b'\\' | b'\n')
+            {
+                let rest = &segmento[i + 1..];
+                let ch = rest.chars().next().unwrap_or('\0');
+                salida.push(ch);
+                i += 1 + ch.len_utf8();
+                inicio = false;
+                continue;
+            }
+            if b == b'$' {
+                expansion = true;
+            }
+            let rest = &segmento[i..];
+            let ch = rest.chars().next().unwrap_or('\0');
+            salida.push(ch);
+            i += ch.len_utf8();
+            inicio = false;
+            continue;
+        }
+        if matches!(
+            b,
+            b' ' | b'\t' | b';' | b'|' | b'&' | b'<' | b'>' | b'\n' | b'\r'
+        ) {
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            comilla = b;
+            i += 1;
+            inicio = false;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let rest = &segmento[i + 1..];
+            let ch = rest.chars().next().unwrap_or('\0');
+            salida.push(ch);
+            i += 1 + ch.len_utf8();
+            inicio = false;
+            continue;
+        }
+        if b == b'$' || (inicio && b == b'~') {
+            expansion = true;
+        }
+        let rest = &segmento[i..];
+        let ch = rest.chars().next().unwrap_or('\0');
+        salida.push(ch);
+        i += ch.len_utf8();
+        inicio = false;
+    }
+    (salida, expansion, i)
+}
+
+fn es_dispositivo_nulo_redir(objetivo: &str) -> bool {
+    objetivo == "/dev/null" || (cfg!(windows) && objetivo.eq_ignore_ascii_case("nul"))
+}
+
+fn normalizar_ruta_redir(objetivo: &str) -> Result<String, Error> {
+    if objetivo.starts_with("\\\\") || objetivo.starts_with("//") {
+        return Err(Error::Fuera);
+    }
+    #[cfg(windows)]
+    if let Some(sin_barra) = objetivo.strip_prefix('/') {
+        let bytes = sin_barra.as_bytes();
+        if let Some(&unidad) = bytes.first()
+            && unidad.is_ascii_alphabetic()
+            && matches!(bytes.get(1), None | Some(b'/'))
+        {
+            let resto = &sin_barra[1..];
+            return Ok(if resto.is_empty() {
+                format!("{}:\\", unidad as char)
+            } else {
+                format!("{}:{}", unidad as char, resto.replace('/', "\\"))
+            });
+        }
+        return Err(Error::Fuera);
+    }
+    Ok(objetivo.to_owned())
+}
+
 fn ejecucion_anidada(command: &str) -> bool {
     let minusculas = command.to_ascii_lowercase();
-    for nombre in ["system", "popen", "os.system"] {
+    for nombre in [
+        "system",
+        "popen",
+        "os.system",
+        "os.popen",
+        "os.spawn",
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.popen",
+        "execsync",
+        "spawnsync",
+        "execfilesync",
+    ] {
         let mut desde = 0;
         while let Some(rel) = minusculas[desde..].find(nombre) {
             let ini = desde + rel;
@@ -231,6 +491,73 @@ fn programa_interno(palabras: &[String], indice: usize) -> Option<&str> {
     None
 }
 
+const WRAPPERS_ENVOLVENTES: &[&str] = &[
+    "env", "command", "nohup", "nice", "time", "timeout", "stdbuf", "exec", "xargs",
+];
+
+fn nombre_base_comando(programa: &str) -> String {
+    let base = programa
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(programa)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_owned()
+}
+
+fn programa_envuelto(palabras: &[String]) -> Option<&str> {
+    let primero = palabras.first().map(String::as_str)?;
+    let base = nombre_base_comando(primero);
+    if !WRAPPERS_ENVOLVENTES.contains(&base.as_str()) {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut salto_valor_numero = matches!(base.as_str(), "timeout");
+    while i < palabras.len() {
+        let arg = palabras[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            if matches!(
+                arg,
+                "-u" | "--unset"
+                    | "-C"
+                    | "--chdir"
+                    | "-n"
+                    | "--adjustment"
+                    | "-s"
+                    | "--signal"
+                    | "-k"
+                    | "--kill-after"
+                    | "-i"
+                    | "-o"
+                    | "-e"
+                    | "-P"
+                    | "-I"
+                    | "-L"
+                    | "-a"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if base == "env" && es_asignacion(arg) {
+            i += 1;
+            continue;
+        }
+        if salto_valor_numero {
+            salto_valor_numero = false;
+            i += 1;
+            continue;
+        }
+        return programa_de(arg);
+    }
+    palabras.get(i).and_then(|p| programa_de(p.as_str()))
+}
+
 fn programa_de(valor: &str) -> Option<&str> {
     let primero = valor.split_whitespace().next()?;
     let primero = primero
@@ -266,7 +593,10 @@ fn segmentos(command: &str) -> Vec<&str> {
         } else if matches!(c, b'\'' | b'"') {
             comilla = Some(c);
         } else if matches!(c, b';' | b'|' | b'&' | b'\n' | b'\r') {
-            if c == b'&' && (i > 0 && bytes[i - 1] == b'>' || bytes.get(i + 1) == Some(&b'>')) {
+            if c == b'&'
+                && ((i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+                    || bytes.get(i + 1) == Some(&b'>'))
+            {
                 i += 1;
                 continue;
             }
@@ -476,13 +806,16 @@ fn entorno_de(shell: &Shell) -> Result<(Vec<String>, Option<HomeTemporal>), Erro
                 );
                 carpetas.push(base.join("bin").to_string_lossy().into_owned());
             }
-            if let Ok(path_usuario) = std::env::var("PATH")
-                && !path_usuario.trim().is_empty()
-            {
-                carpetas.push(path_usuario);
-            }
             carpetas.push(format!(r"{sistema}\System32"));
             carpetas.push(sistema);
+            if let Ok(path_usuario) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_usuario) {
+                    let texto = dir.to_string_lossy();
+                    if dir.is_absolute() && !texto.starts_with("\\\\") && !texto.starts_with("//") {
+                        carpetas.push(texto.into_owned());
+                    }
+                }
+            }
             reemplazar_path(&mut entorno, &carpetas.join(";"));
             reenviar_variables(&mut entorno, CONFIG_WINDOWS, |nombre| {
                 std::env::var(nombre).ok()
@@ -496,14 +829,17 @@ fn entorno_de(shell: &Shell) -> Result<(Vec<String>, Option<HomeTemporal>), Erro
         Clase::Unix => {
             let scratch = HomeTemporal::crear()?;
             let mut entorno = entorno_unix(&scratch.ruta.to_string_lossy());
-            if let Ok(path_usuario) = std::env::var("PATH")
-                && !path_usuario.trim().is_empty()
-            {
-                for var in &mut entorno {
-                    if var.starts_with("PATH=") {
-                        *var = format!("PATH={path_usuario}:/usr/local/bin:/usr/bin:/bin");
-                    }
-                }
+            if let Ok(path_usuario) = std::env::var("PATH") {
+                let mut limpias: Vec<String> = std::env::split_paths(&path_usuario)
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .collect();
+                limpias.extend(
+                    ["/usr/local/bin", "/usr/bin", "/bin"]
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+                reemplazar_path(&mut entorno, &limpias.join(":"));
             }
             reenviar_variables(&mut entorno, CONFIG_UNIX, |nombre| {
                 std::env::var(nombre).ok()
@@ -525,7 +861,6 @@ fn entorno_de(shell: &Shell) -> Result<(Vec<String>, Option<HomeTemporal>), Erro
 }
 
 /// Cambia el `PATH=` del entorno mínimo por el del shell, sin tocar el resto.
-#[cfg(windows)]
 fn reemplazar_path(entorno: &mut [String], path: &str) {
     for variable in entorno.iter_mut() {
         if variable.starts_with("PATH=") {
@@ -538,6 +873,34 @@ fn reemplazar_path(entorno: &mut [String], path: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// El plazo del turno corta el comando y lo avisa; la herramienta no se
+    /// queda esperando al proceso colgado.
+    #[test]
+    fn bash_corta_por_plazo_y_lo_avisa() {
+        let base = tempfile::tempdir().expect("carpeta temporal");
+        let set = Set::new(super::super::Config {
+            folders: vec![base.path().to_string_lossy().into_owned()],
+            programs: vec!["sleep".to_owned()],
+            timeout: Duration::from_millis(300),
+            ..super::super::Config::default()
+        })
+        .expect("Set con sleep");
+        let inicio = std::time::Instant::now();
+        let error = run_bash(
+            &set,
+            serde_json::json!({"command": "sleep 5"}),
+            &CancelToken::new(),
+        )
+        .expect_err("un comando colgado termina con error");
+        let mensaje = error.to_string();
+        assert!(mensaje.contains("se pasó de 300ms"), "{mensaje}");
+        assert!(
+            inicio.elapsed() < Duration::from_secs(3),
+            "tardó {:?} en cortar el comando",
+            inicio.elapsed()
+        );
+    }
 
     #[cfg(windows)]
     #[test]
@@ -981,5 +1344,119 @@ mod tests {
                 "el rechazo no explica la sustitución: {error}"
             );
         }
+    }
+
+    #[test]
+    fn bash_rechaza_redirecciones_fuera_de_carpeta() {
+        let padre = tempfile::tempdir().expect("carpeta padre");
+        let workspace = padre.path().join("workspace");
+        let afuera = padre.path().join("afuera");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&afuera).expect("afuera");
+        let set = Set::new(super::super::Config {
+            folders: vec![workspace.to_string_lossy().into_owned()],
+            read_folders: vec![afuera.to_string_lossy().into_owned()],
+            programs: vec!["echo".to_owned(), "tail".to_owned()],
+            ..super::super::Config::default()
+        })
+        .expect("Set de prueba");
+
+        let fuera_slash = afuera.join("pwn.txt").to_string_lossy().replace('\\', "/");
+        for comando in [
+            format!("echo hola > {fuera_slash}"),
+            format!("echo hola >> '{fuera_slash}'"),
+            "echo hola > ../afuera/pwn.txt".to_owned(),
+            "echo hola > /etc/passwd".to_owned(),
+            "echo hola > $TEMP/pwn.txt".to_owned(),
+            "echo hola > ~/pwn.txt".to_owned(),
+        ] {
+            let err = validar_programas(&set, &comando, &workspace)
+                .expect_err("la redirección fuera de roots debe bloquearse");
+            assert!(matches!(err, Error::Fuera), "{comando}: {err:?}");
+        }
+
+        // Carpeta solo-lectura permite `<`, pero no `>`.
+        assert!(validar_programas(&set, &format!("tail < {fuera_slash}"), &workspace).is_ok());
+        assert!(validar_programas(&set, &format!("echo x > {fuera_slash}"), &workspace).is_err());
+
+        // Dentro del workspace, nul y dup de fd siguen pasando.
+        for ok in [
+            "echo x > inside.txt 2>&1",
+            "echo x > /dev/null",
+            "echo x >&2",
+            "echo 'texto > /afuera/no_es_redir' > inside.txt",
+        ] {
+            assert!(validar_programas(&set, ok, &workspace).is_ok(), "{ok}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_rechaza_rutas_git_bash_fuera_y_prioriza_system32_en_path() {
+        let base = tempfile::tempdir().expect("carpeta temporal");
+        let set = Set::new(super::super::Config {
+            folders: vec![base.path().to_string_lossy().into_owned()],
+            programs: vec!["echo".to_owned()],
+            ..super::super::Config::default()
+        })
+        .expect("Set");
+        let err = validar_programas(&set, "echo x > /c/Windows/Temp/pwn.txt", base.path())
+            .expect_err("ruta /c/... fuera del workspace debe rechazarse");
+        assert!(matches!(err, Error::Fuera), "{err:?}");
+
+        let (entorno, _) = entorno_de(&Shell {
+            programa: PathBuf::from(r"C:\Git\bin\bash.exe"),
+            args: Vec::new(),
+            clase: Clase::GitBash { base: None },
+        })
+        .expect("entorno GitBash");
+        let path_line = entorno
+            .iter()
+            .find(|v| v.starts_with("PATH="))
+            .expect("PATH en entorno");
+        let entradas: Vec<&str> = path_line.trim_start_matches("PATH=").split(';').collect();
+        assert!(
+            entradas[0].to_ascii_lowercase().ends_with(r"\system32"),
+            "System32 debe ir antes que el PATH del usuario: {entradas:?}"
+        );
+        assert!(
+            entradas
+                .iter()
+                .all(|e| !e.is_empty() && Path::new(e).is_absolute() && !e.starts_with("\\\\")),
+            "PATH no debe incluir rutas relativas ni UNC: {entradas:?}"
+        );
+    }
+
+    #[test]
+    fn wrappers_como_env_timeout_exec_xargs_no_saltan_la_lista() {
+        let workspace = tempfile::tempdir().expect("carpeta temporal");
+        let set = Set::new(super::super::Config {
+            folders: vec![workspace.path().to_string_lossy().into_owned()],
+            programs: vec![
+                "env".to_owned(),
+                "timeout".to_owned(),
+                "exec".to_owned(),
+                "xargs".to_owned(),
+                "echo".to_owned(),
+            ],
+            ..super::super::Config::default()
+        })
+        .expect("Set");
+
+        for cmd in [
+            "env FOO=1 rm -rf .",
+            "timeout 5 rm -rf .",
+            "exec rm -rf .",
+            "echo x | xargs rm",
+        ] {
+            let err = validar_programas(&set, cmd, workspace.path())
+                .expect_err("el programa envuelto fuera de la lista debe rechazarse");
+            assert!(
+                matches!(err, Error::ProgramaNoPermitidoEnBash { ref programa, .. } if programa == "rm"),
+                "{cmd}: {err:?}"
+            );
+        }
+        assert!(validar_programas(&set, "env FOO=1 echo hola", workspace.path()).is_ok());
+        assert!(validar_programas(&set, "timeout 5 echo hola", workspace.path()).is_ok());
     }
 }

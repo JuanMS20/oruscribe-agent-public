@@ -202,103 +202,15 @@ mod tests {
     use super::*;
     use crate::sesion::SessionError;
 
-    /// Un backend al que le falla la red las 20 primeras llamadas y después
-    /// responde: reproduce el blip que quemaba el cupo de lecturas (#113).
-    struct BackendConBlip {
-        llamadas: AtomicU32,
-    }
-
-    #[async_trait]
-    impl Backend for BackendConBlip {
-        async fn me(&self) -> Result<Me, SessionError> {
-            Err(SessionError::Tool("no usado".to_owned()))
-        }
-
-        async fn tasks(&self) -> Result<Vec<Task>, SessionError> {
-            Err(SessionError::Tool("no usado".to_owned()))
-        }
-
-        async fn rooms(&self) -> Result<Vec<Room>, SessionError> {
-            Err(SessionError::Tool("no usado".to_owned()))
-        }
-
-        async fn messages(&self, _: &str, _: i64, _: i64) -> Result<MessagesPage, SessionError> {
-            Err(SessionError::Tool("no usado".to_owned()))
-        }
-
-        async fn send(&self, _: &str, _: &str, _: &str) -> Result<(), SessionError> {
-            Err(SessionError::Tool("no usado".to_owned()))
-        }
-
-        async fn tool_specs(&self) -> Result<Vec<ToolSpec>, SessionError> {
-            Ok(Vec::new())
-        }
-
-        async fn call_tool(&self, _: &str, _: JsonObject) -> Result<String, SessionError> {
-            if self.llamadas.fetch_add(1, Ordering::SeqCst) < 20 {
-                Err(SessionError::Connect("sin red".to_owned()))
-            } else {
-                Ok("resultado del servidor".to_owned())
-            }
-        }
-
-        async fn doorbell(&self) -> Result<orus_org::doorbell::Config, SessionError> {
-            Err(SessionError::Tool("no usado".to_owned()))
-        }
-    }
-
-    /// #113: un blip de red no puede gastar el cupo de lecturas. El adaptador
-    /// conserva la variante de conexión y `mcptools` devuelve la reserva.
-    #[tokio::test]
-    async fn un_blip_de_red_no_gasta_el_cupo_de_lecturas() {
-        let backend = Arc::new(BackendConBlip {
-            llamadas: AtomicU32::new(0),
-        });
-        let herramienta = McpTool::new(
-            Some(Arc::new(AdaptadorMcp {
-                backend,
-                telemetria: Telemetry::new(false, "test", None),
-            })),
-            ToolSpec {
-                name: "get_my_tasks".to_owned(),
-                description: "tareas".to_owned(),
-                schema: json!({"type": "object"}),
-            },
-            &RegistroLecturas::new(),
-        );
-
-        for _ in 0..20 {
-            herramienta
-                .run(json!({}))
-                .await
-                .expect_err("la red falla durante el blip");
-        }
-        for _ in 0..15 {
-            herramienta
-                .run(json!({}))
-                .await
-                .expect("la ventana sigue entera cuando vuelve la red");
-        }
-        let error = herramienta
-            .run(json!({}))
-            .await
-            .expect_err("la dieciséis con red cae como sondeo");
-        assert!(
-            error.to_string().contains("parece sondeo"),
-            "el cupo se agotó antes de tiempo: {error}"
-        );
-    }
-
-    /// Lo que responde el `Backend`: el transporte caído pasa por el mismo
-    /// `org_error` que usa `Cliente`, o el servidor rechaza la herramienta.
+    /// Lo que responde el backend: el transporte caído pasa por `org_error`
+    /// como en `Cliente` (#148), o el servidor rechaza la herramienta.
     #[derive(Clone, Copy)]
     enum Fallo {
         Transporte,
         Herramienta,
     }
 
-    /// El backend de los tests de #148: falla como en producción y después
-    /// responde, para ver si la ventana se gastó durante el blip.
+    /// Falla las 20 primeras llamadas como en producción y después responde.
     struct BackendQueFalla {
         fallo: Fallo,
         llamadas: AtomicU32,
@@ -373,11 +285,10 @@ mod tests {
         )
     }
 
-    /// #148: el error de transporte sale de `org_error` como en `Cliente`, el
-    /// adaptador no lo aplana a `Tool` y `mcptools` devuelve el cupo. Veinte
-    /// fallos seguidos dejan enteras las 15 lecturas de la ventana.
+    /// #113/#148: veinte fallos de red seguidos no gastan las 15 lecturas de
+    /// la ventana; la dieciséis con red vuelve a contar y cae como sondeo.
     #[tokio::test]
-    async fn el_transporte_caido_conserva_la_variante_y_no_gasta_el_cupo() {
+    async fn un_blip_de_red_no_gasta_el_cupo_de_lecturas() {
         let adaptador = AdaptadorMcp {
             backend: Arc::new(BackendQueFalla::nuevo(Fallo::Transporte)),
             telemetria: Telemetry::new(false, "test", None),
@@ -396,26 +307,26 @@ mod tests {
             herramienta
                 .run(json!({}))
                 .await
-                .expect_err("el transporte falla durante el blip");
+                .expect_err("la red falla durante el blip");
         }
         for _ in 0..15 {
             herramienta
                 .run(json!({}))
                 .await
-                .expect("la ventana sigue entera cuando vuelve el transporte");
+                .expect("la ventana sigue entera cuando vuelve la red");
         }
         let error = herramienta
             .run(json!({}))
             .await
-            .expect_err("la dieciséis con transporte cae como sondeo");
+            .expect_err("la dieciséis con red cae como sondeo");
         assert!(
             error.to_string().contains("parece sondeo"),
             "el cupo se agotó antes de tiempo: {error}"
         );
     }
 
-    /// #94: lo que el servidor SÍ respondió sigue gastando la ventana; no se
-    /// reembolsa un error de herramienta.
+    /// #94: lo que el servidor SÍ respondió sigue gastando la ventana; un
+    /// error de herramienta no se reembolsa.
     #[tokio::test]
     async fn un_error_de_herramienta_si_gasta_el_cupo_de_lecturas() {
         let herramienta = herramienta(Arc::new(BackendQueFalla::nuevo(Fallo::Herramienta)));

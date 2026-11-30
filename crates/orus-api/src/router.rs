@@ -161,6 +161,7 @@ pub(crate) fn router_con(
         .layer(Extension(autostart))
         .layer(Extension(agent_models::UrlCatalogo(models_url)))
         .layer(Extension(http))
+        .layer(Extension(crate::agent_voice::ClienteVoz::nuevo()))
         .layer(Extension(modelos))
         .layer(Extension(pick_folder))
         .layer(Extension(instalador))

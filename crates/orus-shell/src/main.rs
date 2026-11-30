@@ -60,6 +60,14 @@ mod escritorio {
     /// Punto de entrada real. El orden importa: `--uninstall` corre antes del
     /// mutex para que el desinstalador no dependa de que la app esté cerrada.
     pub fn arrancar() -> std::process::ExitCode {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            // SAFETY: se fija al inicio absoluto del proceso, antes de crear el
+            // event loop GTK/tao, el servidor Tokio o cualquier hilo secundario.
+            unsafe {
+                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            }
+        }
         instalar_hook_panic();
         orus_app::Telemetry::from_env(orus_config::load().telemetry_on());
         let args: Vec<String> = std::env::args().collect();
@@ -71,12 +79,18 @@ mod escritorio {
             return std::process::ExitCode::SUCCESS;
         }
 
-        if let Err(error) = desinstalar(&args) {
-            mensaje(
-                &format!("No se pudo desinstalar: {error}"),
-                Severidad::Error,
-            );
-            return std::process::ExitCode::FAILURE;
+        // Desinstalar nunca abre la app: se atiende y se sale. Antes el flujo
+        // seguía hasta crear la ventana y el proceso quedaba vivo tras
+        // desinstalar (el instalador esperaba para siempre).
+        if let Some(remove_data) = orus_install::windows::argumentos_desinstalacion(&args) {
+            if let Err(error) = desinstalar(remove_data) {
+                mensaje(
+                    &format!("No se pudo desinstalar: {error}"),
+                    Severidad::Error,
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+            return std::process::ExitCode::SUCCESS;
         }
 
         let instancia = match instancia::adquirir_del_sistema(&args) {
@@ -98,6 +112,7 @@ mod escritorio {
             Arc::new(move || enviar(&proxy, Aviso::Salir))
         };
         let acciones = Arc::new(Acciones::nuevas(salir));
+
         let servidor = match arranque::iniciar(acciones) {
             Ok(servidor) => servidor,
             Err(error) => {
@@ -105,7 +120,7 @@ mod escritorio {
                     &format!("Oruscribe Agente no pudo arrancar: {error}"),
                     Severidad::Error,
                 );
-                return std::process::ExitCode::SUCCESS;
+                return std::process::ExitCode::FAILURE;
             }
         };
 
@@ -116,9 +131,11 @@ mod escritorio {
                     &format!("Oruscribe Agente no pudo abrir la ventana: {error}"),
                     Severidad::Error,
                 );
-                return std::process::ExitCode::SUCCESS;
+                return std::process::ExitCode::FAILURE;
             }
         };
+        #[cfg(windows)]
+        servidor.fijar_dueno_ventana(ventana.hwnd());
 
         let mut bandeja = None;
         let mut primer_error = None;
@@ -144,6 +161,9 @@ mod escritorio {
                 "Oruscribe Agente no pudo crear la bandeja: {error}. La app sigue abierta sin icono en la bandeja."
             );
             std::thread::spawn(move || mensaje(&texto, Severidad::Error));
+        }
+        if bandeja.is_some() {
+            bandeja::calentar_host_real();
         }
 
         #[cfg(windows)]
@@ -175,7 +195,7 @@ mod escritorio {
                 } => {
                     // Sin bandeja no hay forma de volver a abrir la ventana:
                     // esconderla dejaría la app viva y sin manera de alcanzarla.
-                    if bandeja.is_none() || !bandeja::hay_host_real() {
+                    if bandeja.is_none() || !bandeja::hay_host_real_en_ui() {
                         salir(control);
                     } else {
                         ventana.ocultar();
@@ -202,11 +222,7 @@ mod escritorio {
     /// Primero se confirma que se puede desinstalar; solo después se borran
     /// la sesión y las conversaciones. Agregar o quitar programas usa este
     /// camino y no debe dejar al usuario sin datos si falla el desinstalador.
-    fn desinstalar(args: &[String]) -> Result<(), String> {
-        let Some(remove_data) = orus_install::windows::argumentos_desinstalacion(args) else {
-            return Ok(());
-        };
-
+    fn desinstalar(remove_data: bool) -> Result<(), String> {
         let fallos = orus_shell::arranque::desinstalar_antes_de_borrar(
             remove_data,
             desinstalar_sistema,

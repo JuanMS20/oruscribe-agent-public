@@ -228,60 +228,39 @@ mod tests {
         }
     }
 
-    /// #95: instalar hace IO síncrono pesado; tiene que correr en un hilo
-    /// bloqueante, no en el worker async que atiende el resto de la API.
+    /// #95: instalar y desinstalar hacen IO síncrono pesado; tienen que correr
+    /// en un hilo bloqueante, no en el worker async que atiende el resto de la
+    /// API.
     #[tokio::test]
-    async fn instalar_no_bloquea_el_worker_async() {
-        let (setup, iniciado, libre, libre_al_terminar) = instalador_que_espera();
-        let fin = Arc::new(AtomicBool::new(false));
-        let handler = tokio::spawn({
-            let setup = Arc::clone(&setup);
-            let fin = Arc::clone(&fin);
-            async move {
-                let respuesta = instalar(Extension(setup), Body::empty()).await;
-                fin.store(true, Ordering::SeqCst);
-                respuesta
-            }
-        });
-        let testigo = tokio::spawn(testigo_de_worker(
-            iniciado,
-            Arc::clone(&libre),
-            Arc::clone(&fin),
-        ));
-        let respuesta = handler.await.expect("el handler termina");
-        testigo.await.expect("el testigo termina");
-        assert_eq!(respuesta.status(), StatusCode::OK);
-        assert!(
-            libre_al_terminar.load(Ordering::SeqCst),
-            "install bloqueó el worker async hasta terminar"
-        );
-    }
-
-    /// #95: desinstalar también hace IO síncrono (borrar sesión y archivos).
-    #[tokio::test]
-    async fn desinstalar_no_bloquea_el_worker_async() {
-        let (setup, iniciado, libre, libre_al_terminar) = instalador_que_espera();
-        let fin = Arc::new(AtomicBool::new(false));
-        let handler = tokio::spawn({
-            let setup = Arc::clone(&setup);
-            let fin = Arc::clone(&fin);
-            async move {
-                let respuesta = desinstalar(Extension(setup), Body::empty()).await;
-                fin.store(true, Ordering::SeqCst);
-                respuesta
-            }
-        });
-        let testigo = tokio::spawn(testigo_de_worker(
-            iniciado,
-            Arc::clone(&libre),
-            Arc::clone(&fin),
-        ));
-        let respuesta = handler.await.expect("el handler termina");
-        testigo.await.expect("el testigo termina");
-        assert_eq!(respuesta.status(), StatusCode::OK);
-        assert!(
-            libre_al_terminar.load(Ordering::SeqCst),
-            "uninstall bloqueó el worker async hasta terminar"
-        );
+    async fn instalar_y_desinstalar_no_bloquean_el_worker_async() {
+        for (nombre, accion) in [("install", 0u8), ("uninstall", 1u8)] {
+            let (setup, iniciado, libre, libre_al_terminar) = instalador_que_espera();
+            let fin = Arc::new(AtomicBool::new(false));
+            let handler = tokio::spawn({
+                let setup = Arc::clone(&setup);
+                let fin = Arc::clone(&fin);
+                async move {
+                    let respuesta = if accion == 0 {
+                        instalar(Extension(setup), Body::empty()).await
+                    } else {
+                        desinstalar(Extension(setup), Body::empty()).await
+                    };
+                    fin.store(true, Ordering::SeqCst);
+                    respuesta
+                }
+            });
+            let testigo = tokio::spawn(testigo_de_worker(
+                iniciado,
+                Arc::clone(&libre),
+                Arc::clone(&fin),
+            ));
+            let respuesta = handler.await.expect("el handler termina");
+            testigo.await.expect("el testigo termina");
+            assert_eq!(respuesta.status(), StatusCode::OK);
+            assert!(
+                libre_al_terminar.load(Ordering::SeqCst),
+                "{nombre} bloqueó el worker async hasta terminar"
+            );
+        }
     }
 }

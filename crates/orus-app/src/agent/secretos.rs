@@ -101,4 +101,14 @@ pub(crate) fn guardar_clave_para(
 /// El registro de lo que el agente hizo solo. Sin proveedor la vista es `[]`.
 pub trait WakeLog: Send + Sync {
     fn entries(&self) -> Vec<WakeEntry>;
+
+    fn stats(&self) -> (usize, u32, u64) {
+        let hoy = chrono::Local::now().date_naive();
+        let ejecuciones = self
+            .entries()
+            .into_iter()
+            .filter(|e| e.at.date_naive() == hoy)
+            .count() as u32;
+        (0, ejecuciones, 0)
+    }
 }

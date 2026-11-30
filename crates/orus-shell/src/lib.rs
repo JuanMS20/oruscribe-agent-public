@@ -12,4 +12,6 @@ pub mod instancia;
 pub mod navegador;
 #[cfg(windows)]
 pub mod selector_carpeta;
+#[cfg(any(target_os = "linux", test))]
+pub mod selector_carpeta_linux;
 pub mod ventana;

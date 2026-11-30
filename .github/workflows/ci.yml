@@ -57,12 +57,25 @@ jobs:
       - name: Prueba del turno completo con el proveedor falso
         run: |
           cargo build --workspace --locked --bin fake-provider
-          cargo test --workspace --locked --test agent_turno -- --ignored
+          cargo test -p orus-app --locked --test integracion -- --ignored agent_turno::
+
+      # Restauración real de la sesión: ~9 s de reintentos, fuera de la suite
+      # rápida, pero el gate la exige antes de publicar.
+      - name: Arranque real con sesión guardada
+        run: cargo test --workspace --locked --test arranque -- --ignored
 
       - name: Prueba real de la app contra el proveedor y un Sentry falso
         run: |
           cargo build --workspace --locked --bin orus-server --bin fake-provider
           python scripts/e2e-real.py
+
+      - name: Humo de pintado de las 12 vistas en un navegador real
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/smoke-ui.ps1 -Bin target\debug\orus-server.exe
+
+      - name: Humo autenticado de la UI con sesión y backend falsos
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/smoke-ui-auth.ps1
 
       - name: Compilar la app para Windows
         env:
@@ -143,6 +156,9 @@ jobs:
           cargo build --workspace --locked --bin orus-server --bin fake-provider
           python3 scripts/e2e-real.py
 
+      - name: Arranque real con sesión guardada
+        run: cargo test --workspace --locked --test arranque -- --ignored
+
       - name: Prueba del propio humo con apps de mentira
         run: sh scripts/test-smoke-linux.sh
 
@@ -162,25 +178,15 @@ jobs:
           chmod +x scripts/smoke-linux.sh
           xvfb-run -a -s "-screen 0 1280x1024x24" scripts/smoke-linux.sh target/release/orus-shell
 
-      - name: Armar el tar.gz
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -1)
-          mkdir -p build/linux/pkg build/release
-          objdump -T target/release/orus-shell |
-            sed -n 's/.*GLIBC_\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' |
-            sort -u -t. -k1,1n -k2,2n | tail -n 1 > build/linux/pkg/GLIBC_BASELINE.txt
-          cp target/release/orus-shell build/linux/pkg/oruscribe-agente
-          cp build/linux/install.sh build/linux/pkg/install.sh
-          chmod +x build/linux/pkg/install.sh
-          cp frontend/dist/logo-512.png build/linux/pkg/icon.png
-          printf '%s\n' "$version" > build/linux/pkg/VERSION.txt
-          tar -czf "build/release/oruscribe-agente-$version-linux-x86_64.tar.gz" -C build/linux/pkg .
-          sha256sum "build/release/oruscribe-agente-$version-linux-x86_64.tar.gz" > build/release/SHA256-linux.txt
+      # Instala con install.sh en un prefijo temporal, comprueba ldd/lanzador/
+      # icono/humo y desinstala con --uninstall: tiene que TERMINAR y limpiar
+      # también el autostart. Un --uninstall que abría la app dejó procesos
+      # vivos en Linux.
+      - name: Instalación y desinstalación reales
+        run: sh scripts/test-install-linux.sh target/release/orus-shell
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: oruscribe-shell-linux
-          path: |
-            target/release/orus-shell
-            build/release/oruscribe-agente-*-linux-x86_64.tar.gz
-            build/release/SHA256-linux.txt
+      # El paquete publicable de Linux sale SOLO de `release-linux.yml`, que corre
+      # en ubuntu-22.04 (glibc 2.35). Si este job empaquetara, cualquier persona
+      # podría publicar un tar.gz atado a la glibc de `ubuntu-latest` (hoy 2.43),
+      # que no arranca en Ubuntu 22.04 ni Debian 12. Ver BUG Linux 0.8.7.
+

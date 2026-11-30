@@ -36,9 +36,6 @@ use crate::Rutas;
 /// Nombre visible en accesos, menú Inicio y Agregar o quitar programas.
 pub const NOMBRE_APP: &str = "Oruscribe Agente";
 
-/// Nombre del ejecutable; el espacio es parte del producto.
-pub const NOMBRE_EXE: &str = "Oruscribe Agente.exe";
-
 /// Error de instalación con los textos del contrato dondel contrato los fija.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -32,7 +32,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orus_core::Event;
-pub use orus_harness::Toolset;
 
 use crate::approvals::ApprovalQueue;
 use crate::conversations::Conversations;

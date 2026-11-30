@@ -138,11 +138,14 @@ pub(crate) fn visibles(historial: &[Message]) -> Vec<AgentMessage> {
 const MAX_TEXTO_PASO: usize = 2000;
 
 pub(crate) fn recortar_paso(texto: &str) -> String {
-    let mut salida: String = texto.chars().take(MAX_TEXTO_PASO).collect();
-    if texto.chars().count() > MAX_TEXTO_PASO {
-        salida.push('…');
+    match texto.char_indices().nth(MAX_TEXTO_PASO) {
+        Some((fin, _)) => {
+            let mut salida = texto[..fin].to_owned();
+            salida.push('…');
+            salida
+        }
+        None => texto.to_owned(),
     }
-    salida
 }
 
 /// Reconstruye los pasos `tool_call` y `tool_result` desde el historial
@@ -225,52 +228,33 @@ mod tests {
 
     use super::*;
 
-    fn mensaje_con(imagen: Image) -> Vec<Message> {
-        vec![Message {
-            role: "user".to_owned(),
-            content: "mira".to_owned(),
-            images: Some(vec![imagen]),
-            ..Message::default()
-        }]
-    }
-
-    /// La miniatura es lo que se pinta; el archivo completo se guarda para el
-    /// proveedor y no se repite en cada sondeo.
+    /// La miniatura es lo que se pinta, así que el archivo completo no viaja
+    /// en cada sondeo; sin miniatura la vista conserva el archivo completo.
     #[test]
-    fn la_vista_usa_la_miniatura_y_no_repite_el_archivo() {
-        let visibles = visibles(&mensaje_con(Image {
-            mime: "image/png".to_owned(),
-            data: "completa".to_owned(),
-            preview: "data:image/png;base64,mini".to_owned(),
-        }));
+    fn la_vista_usa_la_miniatura_y_cae_al_archivo_completo() {
+        for (preview, data) in [
+            ("data:image/png;base64,mini".to_owned(), String::new()),
+            (String::new(), "completa".to_owned()),
+        ] {
+            let visibles = visibles(&[Message {
+                role: "user".to_owned(),
+                content: "mira".to_owned(),
+                images: Some(vec![Image {
+                    mime: "image/png".to_owned(),
+                    data: "completa".to_owned(),
+                    preview: preview.clone(),
+                }]),
+                ..Message::default()
+            }]);
 
-        assert_eq!(
-            visibles[0].images,
-            Some(vec![AgentImage {
-                mime: "image/png".to_owned(),
-                data: String::new(),
-                preview: "data:image/png;base64,mini".to_owned(),
-            }]),
-            "con miniatura, la vista no repite el data completo"
-        );
-    }
-
-    #[test]
-    fn la_vista_cae_al_archivo_completo_sin_miniatura() {
-        let visibles = visibles(&mensaje_con(Image {
-            mime: "image/png".to_owned(),
-            data: "completa".to_owned(),
-            preview: String::new(),
-        }));
-
-        assert_eq!(
-            visibles[0].images,
-            Some(vec![AgentImage {
-                mime: "image/png".to_owned(),
-                data: "completa".to_owned(),
-                preview: String::new(),
-            }]),
-            "sin miniatura, la vista conserva el archivo completo"
-        );
+            assert_eq!(
+                visibles[0].images,
+                Some(vec![AgentImage {
+                    mime: "image/png".to_owned(),
+                    data,
+                    preview,
+                }])
+            );
+        }
     }
 }

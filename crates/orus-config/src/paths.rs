@@ -15,6 +15,7 @@ pub fn data_dir() -> PathBuf {
     if let Some(value) = env_non_empty("ORUSCRIBE_DATA_DIR") {
         return PathBuf::from(value);
     }
+    #[cfg(windows)]
     if let Some(value) = env_non_empty("LOCALAPPDATA") {
         return PathBuf::from(value).join(APP_DIR);
     }
@@ -29,12 +30,7 @@ fn system_config_dir() -> Option<PathBuf> {
     env_non_empty("APPDATA").map(PathBuf::from)
 }
 
-#[cfg(all(not(windows), target_os = "macos"))]
-fn system_config_dir() -> Option<PathBuf> {
-    home_dir().map(|home| home.join("Library").join("Application Support"))
-}
-
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(not(windows))]
 fn system_config_dir() -> Option<PathBuf> {
     if let Some(value) = env_non_empty("XDG_CONFIG_HOME") {
         let path = PathBuf::from(value);
@@ -86,18 +82,30 @@ pub fn data_dir_removable() -> bool {
 
     if let Some(home) = home_dir() {
         let home = clean_path(&home);
-        let clean_lower = clean.to_string_lossy().to_lowercase();
-        let home_lower = home.to_string_lossy().to_lowercase();
-        if clean_lower == home_lower {
-            return false;
-        }
-        let parent_prefix = format!("{clean_lower}{}", std::path::MAIN_SEPARATOR);
-        if home_lower.starts_with(&parent_prefix) {
+        if es_mismo_o_ancestro(&clean, &home) {
             return false;
         }
     }
 
     true
+}
+
+fn es_mismo_o_ancestro(clean: &Path, home: &Path) -> bool {
+    #[cfg(windows)]
+    let (clean_s, home_s) = (
+        clean.to_string_lossy().to_lowercase(),
+        home.to_string_lossy().to_lowercase(),
+    );
+    #[cfg(not(windows))]
+    let (clean_s, home_s) = (
+        clean.to_string_lossy().into_owned(),
+        home.to_string_lossy().into_owned(),
+    );
+    if clean_s == home_s {
+        return true;
+    }
+    let parent_prefix = format!("{clean_s}{}", std::path::MAIN_SEPARATOR);
+    home_s.starts_with(&parent_prefix)
 }
 
 // Limpieza léxica: quita `.`, resuelve `..` sin tocar el
@@ -195,5 +203,16 @@ mod tests {
             sin_prefijo(Path::new(r"\\?\UNC\server\share\x")),
             PathBuf::from(r"\\server\share\x")
         );
+    }
+
+    #[test]
+    fn es_mismo_o_ancestro_respeta_mayusculas_fuera_de_windows() {
+        let a = Path::new("/home/ana");
+        let b = Path::new("/home/Ana");
+        #[cfg(windows)]
+        assert!(es_mismo_o_ancestro(a, b));
+        #[cfg(not(windows))]
+        assert!(!es_mismo_o_ancestro(a, b));
+        assert!(es_mismo_o_ancestro(a, a));
     }
 }

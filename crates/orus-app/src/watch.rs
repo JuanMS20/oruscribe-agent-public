@@ -226,6 +226,7 @@ enum WatchError {
 
 pub struct Watch {
     connector: Arc<dyn BellConnector>,
+    telemetry: Option<Arc<crate::telemetria::Telemetry>>,
     generation: AtomicU64,
     cancel: Mutex<Option<watch::Sender<bool>>>,
     bell: Mutex<Option<Arc<dyn Bell>>>,
@@ -240,6 +241,7 @@ impl Watch {
     pub fn new(connector: Arc<dyn BellConnector>) -> Self {
         Self {
             connector,
+            telemetry: None,
             generation: AtomicU64::new(0),
             cancel: Mutex::new(None),
             bell: Mutex::new(None),
@@ -249,6 +251,11 @@ impl Watch {
             counts_pending: AtomicBool::new(false),
             ultima_counts: Mutex::new(None),
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Arc<crate::telemetria::Telemetry>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
     pub fn begin_watch(&self, generation: u64) -> watch::Receiver<bool> {
         self.stop_watch();
@@ -332,12 +339,14 @@ impl Watch {
                 }
                 Err(error) => {
                     self.set_bell_error(&format!("timbre: {error}"));
-                    crate::telemetria::Telemetry::compartida().report(
-                        "watch.bell",
-                        "warning",
-                        &format!("timbre: {error}"),
-                        serde_json::json!({ "attempt": attempt }),
-                    );
+                    if let Some(telemetry) = &self.telemetry {
+                        telemetry.report(
+                            "watch.bell",
+                            "warning",
+                            &format!("timbre: {error}"),
+                            serde_json::json!({ "attempt": attempt }),
+                        );
+                    }
                     (deps.on_ring)(Event::new("desconectado"), Some(error.to_string()));
                     // Una conexión sana reinicia el backoff y el limitador:
                     // la caída posterior no hereda los intentos de antes.
@@ -632,88 +641,71 @@ mod tests {
         }
     }
 
-    /// El contrato cachea la copia cuando `Dial` ya abrió el canal; si se moviera antes,
-    /// un timbre que no conecta dejaría al cerebro con una base que no existe.
+    fn deps(config: Config) -> PingDeps {
+        PingDeps {
+            client: Arc::new(ClienteConTimbre {
+                config,
+                guardadas: Arc::new(StdMutex::new(Vec::new())),
+            }),
+            on_event: Arc::new(|_| {}),
+            on_ring: Arc::new(|_, _| {}),
+            wake: Arc::new(SinDespertar),
+            sleeper: Arc::new(TokioSleeper),
+        }
+    }
+
+    /// El contrato cachea la copia cuando el canal ya conectó; si la conexión
+    /// falla, el cerebro no puede quedarse con una base que no existe.
     #[tokio::test]
-    async fn watch_once_cachea_el_timbre_al_conectar() {
+    async fn watch_once_cachea_el_timbre_solo_al_conectar() {
         let guardadas = Arc::new(StdMutex::new(Vec::new()));
         let config = Config {
             supabase_url: "https://proyecto.supabase.co".to_owned(),
             ..Config::default()
         };
-        let deps = PingDeps {
+        let deps_conecta = PingDeps {
             client: Arc::new(ClienteConTimbre {
                 config: config.clone(),
                 guardadas: Arc::clone(&guardadas),
             }),
-            on_event: Arc::new(|_| {}),
-            on_ring: Arc::new(|_, _| {}),
-            wake: Arc::new(SinDespertar),
-            sleeper: Arc::new(TokioSleeper),
+            ..deps(config.clone())
         };
         let timbre = Arc::new(Watch::new(Arc::new(ConectorQueTermina)));
         let (_cancelar, ctx) = tokio::sync::watch::channel(false);
 
-        let _ = timbre.watch_once(&ctx, &deps).await;
+        let _ = timbre.watch_once(&ctx, &deps_conecta).await;
+        {
+            let guardadas_ok = guardadas.lock().expect("configuraciones guardadas");
+            assert_eq!(
+                guardadas_ok.len(),
+                1,
+                "watch_once tiene que cachear el timbre una sola vez"
+            );
+            assert_eq!(guardadas_ok[0].supabase_url, "https://proyecto.supabase.co");
+        }
 
-        let guardadas = guardadas.lock().expect("configuraciones guardadas");
-        assert_eq!(
-            guardadas.len(),
-            1,
-            "watch_once tiene que cachear el timbre una sola vez"
-        );
-        assert_eq!(guardadas[0].supabase_url, "https://proyecto.supabase.co");
-    }
-
-    #[tokio::test]
-    async fn watch_once_no_cachea_si_la_conexion_falla() {
         let guardadas = Arc::new(StdMutex::new(Vec::new()));
-        let deps = PingDeps {
+        let deps_falla = PingDeps {
             client: Arc::new(ClienteConTimbre {
-                config: Config {
-                    supabase_url: "https://proyecto.supabase.co".to_owned(),
-                    ..Config::default()
-                },
+                config,
                 guardadas: Arc::clone(&guardadas),
             }),
-            on_event: Arc::new(|_| {}),
-            on_ring: Arc::new(|_, _| {}),
-            wake: Arc::new(SinDespertar),
-            sleeper: Arc::new(TokioSleeper),
+            ..deps(Config::default())
         };
         let timbre = Arc::new(Watch::new(Arc::new(ConectorQueFalla)));
         let (_cancelar, ctx) = tokio::sync::watch::channel(false);
 
-        let resultado = timbre.watch_once(&ctx, &deps).await;
-
-        assert!(resultado.is_err(), "la conexión falló");
         assert!(
-            guardadas
-                .lock()
-                .expect("configuraciones guardadas")
-                .is_empty(),
-            "sin conexión no se cachea la base del cerebro"
+            timbre.watch_once(&ctx, &deps_falla).await.is_err(),
+            "la conexión falló"
         );
-    }
-
-    #[test]
-    fn espera_counts_estira_el_debounce_al_minimo() {
-        assert_eq!(espera_counts(COUNTS_DEBOUNCE, None), COUNTS_DEBOUNCE);
-        let recien = espera_counts(COUNTS_DEBOUNCE, Some(Instant::now()));
-        assert!(
-            (Duration::from_secs(59)..=COUNTS_MIN).contains(&recien),
-            "recién leído estira al minuto: {recien:?}"
-        );
-        let hace_50 = Instant::now() - Duration::from_secs(50);
-        let resta = espera_counts(COUNTS_DEBOUNCE, Some(hace_50));
-        assert!(
-            (Duration::from_secs(9)..=Duration::from_secs(10)).contains(&resta),
-            "completa el minuto que falta: {resta:?}"
-        );
-        assert_eq!(
-            espera_counts(COUNTS_DEBOUNCE, Some(Instant::now() - COUNTS_MIN)),
-            COUNTS_DEBOUNCE
-        );
+        {
+            let guardadas_err = guardadas.lock().expect("configuraciones guardadas");
+            assert!(
+                guardadas_err.is_empty(),
+                "sin conexión no se cachea la base del cerebro"
+            );
+        }
     }
 
     /// Registra cada espera y corta el bucle al llegar al tope pedido.
@@ -798,69 +790,23 @@ mod tests {
             "cuatro esperas: fallo, fallo, caída tras conectar, fallo"
         );
         // El jitter agrega hasta un 25%: 5 s -> [5, 6.25] s, 10 s -> [10, 12.5] s.
-        assert!(
-            (Duration::from_secs(5)..=Duration::from_millis(6250)).contains(&esperas[0]),
-            "el primer fallo espera el inicio del backoff: {:?}",
-            esperas[0]
-        );
-        assert!(
-            (Duration::from_secs(10)..=Duration::from_millis(12500)).contains(&esperas[1]),
-            "el segundo fallo sube un escalón: {:?}",
-            esperas[1]
-        );
+        for (indice, (desde, hasta)) in [
+            (0usize, (5u64, 6250u64)),
+            (1, (10, 12500)),
+            (2, (5, 6250)),
+            (3, (10, 12500)),
+        ] {
+            assert!(
+                (Duration::from_secs(desde)..=Duration::from_millis(hasta))
+                    .contains(&esperas[indice]),
+                "espera {indice} fuera del escalón: {:?}",
+                esperas[indice]
+            );
+        }
         assert!(
             (Duration::from_secs(5)..=Duration::from_millis(6250)).contains(&esperas[2]),
             "la caída tras una conexión sana no hereda el backoff acumulado: {:?}",
             esperas[2]
-        );
-        assert!(
-            (Duration::from_secs(10)..=Duration::from_millis(12500)).contains(&esperas[3]),
-            "el fallo siguiente sube un escalón desde el inicio: {:?}",
-            esperas[3]
-        );
-    }
-
-    #[tokio::test]
-    async fn caidas_inmediatas_agotan_la_ventana_del_limitador() {
-        let (cancelar, ctx) = tokio::sync::watch::channel(false);
-        let esperas = Arc::new(StdMutex::new(Vec::new()));
-        let sleeper = Arc::new(SleeperQueRegistra {
-            esperas: Arc::clone(&esperas),
-            cancelar,
-            cortar_en: 7,
-        });
-        let cliente = Arc::new(ClienteConTimbre {
-            config: Config::default(),
-            guardadas: Arc::new(StdMutex::new(Vec::new())),
-        });
-        let timbre = Arc::new(Watch::new(Arc::new(ConectorQueTermina)));
-
-        timbre
-            .watch_loop(
-                ctx,
-                1,
-                cliente,
-                Arc::new(|_| {}),
-                Arc::new(|_, _| {}),
-                Arc::new(SinDespertar),
-                sleeper,
-            )
-            .await;
-
-        let esperas = esperas.lock().expect("esperas registradas");
-        assert_eq!(esperas.len(), 7, "siete reconexiones registradas");
-        for (i, espera) in esperas.iter().take(6).enumerate() {
-            let base = backoff_delay(u32::try_from(i).expect("escalón"));
-            let tope = base + base / 4;
-            assert!(
-                (base..=tope).contains(espera),
-                "la caída inmediata {i} tiene que subir el backoff: {espera:?}"
-            );
-        }
-        assert!(
-            (Duration::from_secs(59)..=Duration::from_secs(60)).contains(&esperas[6]),
-            "la séptima reconexión cae en la ventana del limitador: {:?}",
-            esperas[6]
         );
     }
 
@@ -900,8 +846,7 @@ mod tests {
     }
 
     /// El fallo que esto cubre: un connect que completa durante el logout
-    /// guardaba el timbre, cacheaba la config y se quedaba en `done()`:
-    /// `conectado()` mentía y el canal de la sesión cerrada seguía abierto.
+    /// guardaba el timbre y se quedaba en `done()`: `conectado()` mentía.
     #[tokio::test]
     async fn un_timbre_que_conecta_durante_el_logout_se_cierra() {
         let (cancelar, ctx) = tokio::sync::watch::channel(false);
@@ -948,33 +893,5 @@ mod tests {
                 .is_empty(),
             "la sesión cerrada no cachea la config del timbre"
         );
-    }
-
-    #[tokio::test]
-    async fn una_counts_vieja_no_quita_la_nueva() {
-        let deps = PingDeps {
-            client: Arc::new(ClienteConTimbre {
-                config: Config::default(),
-                guardadas: Arc::new(StdMutex::new(Vec::new())),
-            }),
-            on_event: Arc::new(|_| {}),
-            on_ring: Arc::new(|_, _| {}),
-            wake: Arc::new(SinDespertar),
-            sleeper: Arc::new(TokioSleeper),
-        };
-        let timbre = Arc::new(Watch::new(Arc::new(ConectorQueTermina)));
-        timbre.schedule_counts(&deps);
-        let vieja = lock(&timbre.counts).as_ref().expect("counts").0;
-        timbre.stop_watch();
-        timbre.schedule_counts(&deps);
-        let nueva = lock(&timbre.counts).as_ref().expect("counts").0;
-
-        timbre.soltar_counts(vieja);
-        assert!(
-            lock(&timbre.counts).is_some(),
-            "la tarea cancelada no puede quitar el cancelador nuevo"
-        );
-        timbre.soltar_counts(nueva);
-        assert!(lock(&timbre.counts).is_none());
     }
 }

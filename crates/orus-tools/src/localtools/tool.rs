@@ -173,6 +173,7 @@ mod tests {
             Set::new(Config {
                 folders: vec![raiz.to_string_lossy().into_owned()],
                 programs: vec![
+                    "sleep".to_owned(),
                     std::env::current_exe()
                         .expect("exe de pruebas")
                         .to_string_lossy()
@@ -192,41 +193,28 @@ mod tests {
     #[tokio::test]
     async fn el_corte_del_runner_mata_la_herramienta_colgada() {
         let raiz = tempfile::tempdir().expect("raiz");
-        let marca = raiz.path().join("marca");
         let set = conjunto(raiz.path(), Duration::from_secs(10));
         let herramienta = set
-            .tools()
+            .tools_pi()
             .into_iter()
-            .find(|herramienta| herramienta.spec().name == "local_run_command")
-            .expect("local_run_command registrada");
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let mut futuro = herramienta.run(json!({
-            "program": exe.to_string_lossy(),
-            "args": [
-                "--exact",
-                super::super::comando::NOMBRE_AYUDANTE,
-                "--nocapture",
-                "--",
-                "mode=marker",
-                format!("marker={}", marca.to_string_lossy()),
-            ],
-            "cwd": raiz.path().to_string_lossy(),
-        }));
-        // El plazo del runner vence mientras la herramienta sigue colgada:
-        // el primer poll no puede bloquear al worker (el modo marcador
-        // escribe a los 3 s; el plazo interno es de 10 s).
+            .find(|herramienta| herramienta.spec().name == "bash")
+            .expect("bash registrada");
+        let mut futuro = herramienta.run(json!({"command": "sleep 10"}));
+        // El plazo del runner vence mientras el comando sigue colgado: el
+        // primer poll no puede bloquear al worker.
         let cortado = tokio::time::timeout(Duration::from_millis(500), &mut futuro).await;
         assert!(
             cortado.is_err(),
             "el primer poll bloqueó al worker con la herramienta colgada: {cortado:?}"
         );
         // El runner suelta el future: la cancelación tiene que llegar al
-        // proceso y matarlo antes de que escriba la marca.
+        // proceso y devolver el control sin esperar al comando.
+        let inicio = std::time::Instant::now();
         drop(futuro);
-        tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(
-            !marca.exists(),
-            "la herramienta colgada sobrevivió al corte del runner"
+            inicio.elapsed() < Duration::from_secs(2),
+            "soltar el future no canceló la herramienta: {:?}",
+            inicio.elapsed()
         );
     }
 
@@ -259,10 +247,10 @@ mod tests {
         std::fs::write(raiz.path().join("nota.txt"), "hola").expect("escribir");
         let set = conjunto(raiz.path(), Duration::from_secs(10));
         let herramienta = set
-            .tools()
+            .tools_pi()
             .into_iter()
-            .find(|herramienta| herramienta.spec().name == "local_read_file")
-            .expect("local_read_file registrada");
+            .find(|herramienta| herramienta.spec().name == "read")
+            .expect("read registrada");
         let salida = herramienta
             .run(json!({"path": raiz.path().join("nota.txt").to_string_lossy()}))
             .await

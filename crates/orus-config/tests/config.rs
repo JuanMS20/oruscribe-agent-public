@@ -575,3 +575,24 @@ fn telemetria_nace_activada_y_respeta_el_apagado() {
         );
     });
 }
+
+#[cfg(not(windows))]
+#[test]
+#[serial]
+fn data_dir_ignora_localappdata_fuera_de_windows() {
+    let fake_win = tempfile::tempdir().expect("temp win");
+    let xdg = tempfile::tempdir().expect("temp xdg");
+    temp_env::with_vars(
+        [
+            ("ORUSCRIBE_DATA_DIR", Some("")),
+            (
+                "LOCALAPPDATA",
+                Some(fake_win.path().to_str().expect("utf8")),
+            ),
+            ("XDG_CONFIG_HOME", Some(xdg.path().to_str().expect("utf8"))),
+        ],
+        || {
+            assert_eq!(data_dir(), xdg.path().join("Oruscribe"));
+        },
+    );
+}

@@ -109,72 +109,62 @@ mod tests {
     }
 
     #[test]
-    fn enruta_por_protocolo() {
-        let anthropic = nuevo_proveedor(
-            &preset(
+    fn enruta_por_protocolo_y_por_url() {
+        for (id, base, protocol, anthropic) in [
+            (
                 "anthropic",
                 "https://api.anthropic.com",
                 PROTOCOLO_ANTHROPIC_MESSAGES,
+                true,
             ),
-            "sk-ant-test",
-            None,
-        )
-        .expect("NuevoProveedor");
-        assert!(
-            matches!(anthropic, Proveedor::Anthropic(_)),
-            "el proveedor no es Anthropic"
-        );
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                PROTOCOLO_OPENAI_CHAT,
+                false,
+            ),
+        ] {
+            let proveedor = nuevo_proveedor(&preset(id, base, protocol), "clave", None)
+                .unwrap_or_else(|error| panic!("{id}: NuevoProveedor: {error}"));
+            assert_eq!(
+                matches!(proveedor, Proveedor::Anthropic(_)),
+                anthropic,
+                "{id}: el adaptador no corresponde al protocolo"
+            );
+        }
 
-        let openai = nuevo_proveedor(
-            &preset("openai", "https://api.openai.com/v1", PROTOCOLO_OPENAI_CHAT),
-            "sk-test",
-            None,
-        )
-        .expect("NuevoProveedor");
-        assert!(
-            matches!(openai, Proveedor::OpenAI(_)),
-            "el proveedor no es OpenAICompat"
-        );
+        for (base, anthropic) in [
+            ("https://api.anthropic.com", true),
+            ("https://minimax.example.com/custom", false),
+        ] {
+            let proveedor = nuevo_proveedor_por_url(base, "clave", None)
+                .unwrap_or_else(|error| panic!("{base}: NuevoProveedorPorURL: {error}"));
+            assert_eq!(
+                matches!(proveedor, Proveedor::Anthropic(_)),
+                anthropic,
+                "{base}: la dirección no salió con el adaptador esperado"
+            );
+        }
     }
 
+    /// Sin dirección o sin adaptador, el error explica la razón del catálogo.
     #[test]
-    fn sin_direccion_usa_la_razon_del_catalogo() {
-        let mut preset = preset("azure", "", PROTOCOLO_CONFIGURADO);
-        preset.reason = "hay que escribir la dirección de tu recurso de Azure".to_owned();
-        let error =
-            nuevo_proveedor(&preset, "sk-test", None).expect_err("una base vacía debe fallar");
+    fn sin_direccion_o_sin_adaptador_usan_la_razon_del_catalogo() {
+        let mut vacio = preset("azure", "", PROTOCOLO_CONFIGURADO);
+        vacio.reason = "hay que escribir la dirección de tu recurso de Azure".to_owned();
+        let error = nuevo_proveedor(&vacio, "clave", None).expect_err("una base vacía debe fallar");
         assert!(
             error.to_string().contains("Azure"),
             "err = {error}, quería la razón del catálogo"
         );
-    }
 
-    #[test]
-    fn rechaza_protocolo_sin_adaptador() {
-        let preset =
+        let mistral =
             buscar_preset_proveedor("mistral").expect("no encontré mistral en el catálogo");
-        let error = nuevo_proveedor(&preset, "sk-test", None)
+        let error = nuevo_proveedor(&mistral, "clave", None)
             .expect_err("un protocolo sin adaptador debe fallar");
         assert!(
             error.to_string().contains("Mistral"),
             "err = {error}, quería la razón del catálogo"
-        );
-    }
-
-    #[test]
-    fn por_url_reconoce_el_catalogo_y_lo_escrito_a_mano() {
-        let anthropic = nuevo_proveedor_por_url("https://api.anthropic.com", "sk-ant-test", None)
-            .expect("NuevoProveedorPorURL");
-        assert!(
-            matches!(anthropic, Proveedor::Anthropic(_)),
-            "api.anthropic.com no salió Anthropic"
-        );
-
-        let propio = nuevo_proveedor_por_url("https://minimax.example.com/custom", "sk-test", None)
-            .expect("NuevoProveedorPorURL");
-        assert!(
-            matches!(propio, Proveedor::OpenAI(_)),
-            "una dirección propia no salió OpenAICompat"
         );
     }
 }

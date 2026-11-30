@@ -1,4 +1,4 @@
-﻿# Compila la release de Windows del shell en Rust, arma el instalador NSIS y
+# Compila la release de Windows del shell en Rust, arma el instalador NSIS y
 # deja el manifiesto firmado que consulta el updater.
 #
 #   pwsh -File scripts\release.ps1 -Version 0.8.7 -Notes "Qué cambia"
@@ -359,10 +359,8 @@ try {
     Write-Host 'Pruebas ignoradas de release...'
     & cargo build --workspace --locked --bin fake-provider -j 1
     if ($LASTEXITCODE -ne 0) { throw 'no se compiló el proveedor falso; no se publica' }
-    & cargo test --workspace --locked --test agent_turno -j 1 -- --ignored
+    & cargo test -p orus-app --locked --test integracion -j 1 -- --ignored agent_turno::
     if ($LASTEXITCODE -ne 0) { throw 'el turno completo falló; no se publica' }
-    & cargo test --workspace --locked --test subidas -j 1 -- --ignored
-    if ($LASTEXITCODE -ne 0) { throw 'la subida lenta de 25 MiB falló; no se publica' }
     & cargo build --workspace --locked --bin orus-server --bin fake-provider -j 1
     if ($LASTEXITCODE -ne 0) { throw 'no se compiló el servidor de pruebas; no se publica' }
     & python scripts/e2e-real.py

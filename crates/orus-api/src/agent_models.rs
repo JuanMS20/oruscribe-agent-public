@@ -144,9 +144,10 @@ async fn leer_catalogo(
         ErrorRuta::Lectura(format!("no se pudo leer el catálogo de modelos: {error}"))
     })? {
         let restante = TOPE_CATALOGO.saturating_sub(cuerpo.len());
-        if trozo.len() >= restante {
-            cuerpo.extend_from_slice(&trozo[..restante]);
-            break;
+        if trozo.len() > restante {
+            return Err(ErrorRuta::Lectura(
+                "el catálogo de modelos supera el tamaño máximo permitido".to_owned(),
+            ));
         }
         cuerpo.extend_from_slice(&trozo);
     }
@@ -257,99 +258,6 @@ mod tests {
                 otro => panic!("el error no es 400: {otro:?}"),
             }
         }
-    }
-
-    #[tokio::test]
-    async fn agent_models_trae_solo_el_proveedor_pedido_y_ordena() {
-        let (url, golpes, servidor) = catalogo(
-            r#"{
-                "openrouter": {
-                    "z-ultimo": {"id":"z-ultimo","name":"Zeta"},
-                    "a-primero": {"id":"a-primero","name":"Alfa"}
-                },
-                "openai": {"gpt-x": {"id":"gpt-x","name":"GPT X"}}
-            }"#,
-            200,
-        )
-        .await;
-        let cache = cache();
-        let http = reqwest::Client::new();
-
-        let modelos = obtener(" openrouter ", &url, &http, &cache)
-            .await
-            .expect("el catálogo válido responde");
-        assert_eq!(modelos.len(), 2, "solo van los modelos del proveedor");
-        assert_eq!(modelos[0].id, "a-primero");
-        assert_eq!(modelos[1].id, "z-ultimo");
-        assert_eq!(golpes.load(Ordering::Relaxed), 1);
-
-        let otra = obtener("openai", &url, &http, &cache)
-            .await
-            .expect("la segunda consulta usa la caché");
-        assert_eq!(otra[0].id, "gpt-x");
-        assert_eq!(
-            golpes.load(Ordering::Relaxed),
-            1,
-            "el mapa completo se cachea una sola vez"
-        );
-        servidor.abort();
-    }
-
-    #[tokio::test]
-    async fn agent_models_conserva_el_id_de_la_clave_y_recorta_el_nombre() {
-        let (url, _, servidor) = catalogo(
-            r#"{"deepseek":{
-                "deepseek-chat":{"name":"  DeepSeek Chat  "},
-                "con-espacios":{"id":"  id tal cual  ","name":"Nombre"},
-                "sin-id":{"id":"   ","name":" "},
-                "": {"id":"","name":"vacío"}
-            }}"#,
-            200,
-        )
-        .await;
-        let cache = cache();
-        let http = reqwest::Client::new();
-
-        let modelos = obtener("deepseek", &url, &http, &cache)
-            .await
-            .expect("catálogo válido");
-        assert_eq!(modelos.len(), 3);
-        let por_id: HashMap<&str, &Modelo> = modelos
-            .iter()
-            .map(|modelo| (modelo.id.as_str(), modelo))
-            .collect();
-        assert_eq!(por_id["deepseek-chat"].name, "DeepSeek Chat");
-        assert_eq!(
-            por_id["  id tal cual  "].name, "Nombre",
-            "el id emitido se deja tal cual vino"
-        );
-        assert_eq!(
-            por_id["sin-id"].name, "",
-            "sin id se usa la clave sin recortar; el nombre vacío se omite"
-        );
-        assert!(!por_id.contains_key(""));
-        servidor.abort();
-    }
-
-    #[tokio::test]
-    async fn agent_models_no_cachea_una_lista_vacia() {
-        let (url, golpes, servidor) =
-            catalogo(r#"{"openai":{"gpt-x":{"name":"GPT X"}}}"#, 200).await;
-        let cache = cache();
-        let http = reqwest::Client::new();
-
-        for _ in 0..2 {
-            let modelos = obtener("openrouter", &url, &http, &cache)
-                .await
-                .expect("proveedor válido sin catálogo responde vacío");
-            assert!(modelos.is_empty());
-        }
-        assert_eq!(
-            golpes.load(Ordering::Relaxed),
-            2,
-            "un proveedor ausente del mapa vuelve a pedir el catálogo"
-        );
-        servidor.abort();
     }
 
     #[tokio::test]

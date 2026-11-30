@@ -45,13 +45,19 @@ impl App {
         connector: Arc<dyn Connector>,
         refresher: Arc<dyn Refresh>,
     ) -> Self {
-        // `Boot` deja `connecting` si hay sesión en disco.
+        // `Boot` deja `connecting` si hay sesión en disco. Es una lectura del
+        // llavero: en Windows cuesta ~1 ms; en Linux, el Secret Service puede
+        // tardar, pero ocurre antes de crear la ventana.
         let status = if store.load().is_ok() {
             Status::Connecting
         } else {
             Status::LoggedOut
         };
-        let telemetry = crate::telemetria::Telemetry::from_env(settings.telemetry_on());
+        let telemetry = crate::telemetria::Telemetry::new(
+            settings.telemetry_on(),
+            env!("CARGO_PKG_VERSION"),
+            None,
+        );
         let store: Arc<dyn Store + Send + Sync> = Arc::from(store);
         Self {
             store,
@@ -129,6 +135,12 @@ impl App {
         self
     }
 
+    pub fn with_telemetry(mut self, telemetry: Arc<crate::telemetria::Telemetry>) -> Self {
+        telemetry.set_enabled(self.settings_snapshot().telemetry_on());
+        self.telemetry = telemetry;
+        self
+    }
+
     pub fn agent(&self) -> Option<Arc<Agent>> {
         self.agent.clone()
     }
@@ -175,10 +187,21 @@ impl App {
             Some(config) => (config.supabase_url.clone(), config.anon_key.clone()),
             None => (String::new(), String::new()),
         };
-        let Ok(token) = self.load_token() else {
+        let Ok(token) = self.cached_token() else {
             return HashMap::new();
         };
         self.avatares.mapa(&org, &base, &anon, &token.access_token)
+    }
+
+    pub fn avatares_cargados(&self) -> usize {
+        self.avatares.cargados()
+    }
+
+    pub fn wake_stats(&self) -> (usize, u32, u64) {
+        self.wake_log
+            .as_ref()
+            .map(|log| log.stats())
+            .unwrap_or((0, 0, 0))
     }
 
     /// El último error crudo de la sesión, sin el flujo de login encima.
@@ -332,7 +355,7 @@ impl App {
 
     /// El token vivo de la sesión, vacío si no hay. Nunca se guarda en los ajustes del agente.
     pub(crate) fn token_de_sesion(&self) -> String {
-        match self.load_token() {
+        match self.cached_token() {
             Ok(token) => token.access_token,
             Err(_) => String::new(),
         }

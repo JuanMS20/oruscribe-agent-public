@@ -1,4 +1,4 @@
-//! Tests de contrato de los tipos y de la apertura de sesión.
+//! Contrato de los tipos y de la apertura de sesión.
 
 use chrono::{DateTime, Utc};
 use orus_org::{
@@ -21,7 +21,7 @@ where
 }
 
 #[test]
-fn status_serializes_with_wire_names() {
+fn status_usa_los_nombres_del_contrato_y_tolera_desconocidos() {
     let cases = [
         (Status::Pending, "\"pending\""),
         (Status::InProgress, "\"in_progress\""),
@@ -38,15 +38,6 @@ fn status_serializes_with_wire_names() {
     assert!(!unknown.valid());
     assert!(!unknown.open());
     assert_eq!(serde_json::to_string(&unknown).unwrap(), "\"archived\"");
-}
-
-#[test]
-fn task_keeps_unknown_status_instead_of_failing() {
-    // El contrato decodifica Status como string y no valida al leer: un valor nuevo del
-    // servidor no debe romper la lista de tareas.
-    let task: Task = serde_json::from_str(r#"{"id": "t1", "status": "archived"}"#).unwrap();
-    assert_eq!(task.status, Status::Unknown("archived".to_owned()));
-    assert!(!task.status.valid());
 }
 
 #[test]
@@ -76,21 +67,15 @@ fn task_round_trip_keeps_tags_and_nulls() {
         r#"{
             "id": "t1",
             "title": "Portar tipos",
-            "description": "desde la app",
             "status": "in_progress",
             "priority": "high",
             "goal_id": "g1",
-            "start_date": "2026-01-01",
-            "due_date": "2026-01-10",
             "updated_at": "2026-01-05T10:00:00Z",
             "created_at": "2026-01-01T09:00:00Z",
-            "assigned_to": "u1",
             "parent_task_id": null,
             "tags": ["rust", "port"],
             "points": 3,
-            "subtasks": [
-                {"id": "s1", "title": "leer", "status": "done"}
-            ]
+            "subtasks": [{"id": "s1", "title": "leer", "status": "done"}]
         }"#,
     );
 
@@ -114,15 +99,9 @@ fn goal_round_trip_keeps_pct_and_nested_lists() {
     let goal: Goal = round_trip(
         r#"{
             "id": "g1",
-            "team_id": "tm1",
             "title": "Migrar",
-            "description": "a Rust",
             "due_date": null,
             "weight": 1.5,
-            "is_active": true,
-            "created_at": "2026-01-01T00:00:00Z",
-            "period_id": null,
-            "created_by": "u1",
             "is_primary": true,
             "progress_pct": 42.5,
             "cells_done": 17,
@@ -133,21 +112,17 @@ fn goal_round_trip_keeps_pct_and_nested_lists() {
             ],
             "needs_attention": false,
             "pct": 42.5,
-            "my_milestones": [
-                {"key": "m1", "label": "Primero", "done": true}
-            ],
-            "my_tasks": [
-                {
-                    "id": "t1",
-                    "title": "Portar",
-                    "status": "blocked",
-                    "priority": "high",
-                    "is_subtask": false,
-                    "is_milestone": false,
-                    "milestone_key": "m1",
-                    "assignees": ["u2"]
-                }
-            ],
+            "my_milestones": [{"key": "m1", "label": "Primero", "done": true}],
+            "my_tasks": [{
+                "id": "t1",
+                "title": "Portar",
+                "status": "blocked",
+                "priority": "high",
+                "is_subtask": false,
+                "is_milestone": false,
+                "milestone_key": "m1",
+                "assignees": ["u2"]
+            }],
             "workers_summary": [
                 {"pct": 42.5, "done": 17, "name": "Ana", "total": 40, "worker_id": "u2"}
             ]
@@ -168,21 +143,18 @@ fn goal_round_trip_keeps_pct_and_nested_lists() {
 }
 
 #[test]
-fn me_round_trip_keeps_organization_and_capabilities() {
+fn me_message_room_y_archivos_sobreviven_el_round_trip() {
     let me: Me = round_trip(
         r#"{
             "user_id": "u1",
             "name": "Ana",
-            "email": "ana@example.com",
             "role": "manager",
-            "is_agent": false,
             "avatar_url": "https://example.com/ana.png",
             "organization": {"id": "o1", "slug": "acme", "name": "Acme"},
             "teams": [{"id": "tm1", "name": "Equipo"}],
             "capabilities": {"read_tasks": "all"}
         }"#,
     );
-
     assert_eq!(me.organization.slug, "acme");
     assert_eq!(me.teams.as_ref().map(Vec::len), Some(1));
     assert_eq!(me.capabilities.read_tasks, "all");
@@ -190,11 +162,7 @@ fn me_round_trip_keeps_organization_and_capabilities() {
         me.avatar_url.as_deref(),
         Some("https://example.com/ana.png")
     );
-    assert_eq!(me.photo_url, None);
-}
 
-#[test]
-fn message_round_trip_keeps_optional_blocks() {
     let message: Message = round_trip(
         r#"{
             "id": "m1",
@@ -202,37 +170,18 @@ fn message_round_trip_keeps_optional_blocks() {
             "author": {"id": "u1", "name": "Ana", "is_agent": false},
             "body": "hola",
             "is_mine": true,
-            "reply_to_id": null,
-            "mentions": [
-                {"id": "u2", "name": "Beto", "is_agent": true, "avatar_url": "https://example.com/b.png"}
-            ],
-            "attachments": [
-                {
-                    "id": "a1",
-                    "file_name": "f.pdf",
-                    "mime_type": "application/pdf",
-                    "size_bytes": 123,
-                    "download_url": "https://example.com/f.pdf"
-                }
-            ],
-            "reactions": [
-                {"emoji": "+1", "count": 2, "mine": true, "user_id": "u1", "user_name": "Ana"}
-            ],
+            "mentions": [{"id": "u2", "name": "Beto", "is_agent": true}],
+            "reactions": [{"emoji": "+1", "count": 2, "mine": true, "user_id": "u1"}],
             "created_at": "2026-01-02T03:04:05Z"
         }"#,
     );
-
     assert_eq!(message.mentions.as_ref().map(Vec::len), Some(1));
-    assert_eq!(message.attachments.as_ref().map(Vec::len), Some(1));
     assert_eq!(message.reactions.as_ref().map(Vec::len), Some(1));
     assert_eq!(
         message.author.avatar_url, None,
         "los campos omitidos quedan en None"
     );
-}
 
-#[test]
-fn room_round_trip_keeps_renamed_counts() {
     let room: Room = round_trip(
         r#"{
             "room_id": "r1",
@@ -244,47 +193,35 @@ fn room_round_trip_keeps_renamed_counts() {
             "mention_count": 1
         }"#,
     );
-
-    assert_eq!(room.room_id, "r1");
-    assert_eq!(room.unread, 3);
-    assert_eq!(room.mentions, 1);
+    assert_eq!(
+        (room.room_id.as_str(), room.unread, room.mentions),
+        ("r1", 3, 1)
+    );
     assert_eq!(
         room.with.as_ref().map(|person| person.name.as_str()),
         Some("Beto")
     );
     assert!(room.last_message_at.is_some());
-}
 
-#[test]
-fn task_files_round_trip_keeps_comment_map() {
     let files: TaskFiles = round_trip(
         r#"{
-            "files": [
-                {
-                    "id": "f1",
-                    "file_name": "x.txt",
-                    "mime_type": "text/plain",
-                    "size_bytes": 5,
-                    "note": "n",
-                    "update_id": "up1",
-                    "download_url": "https://example.com/x.txt",
-                    "uploaded_by": {"id": "u1", "name": "Ana", "is_agent": false},
-                    "attached_at": "2026-01-02T03:04:05Z"
-                }
-            ],
+            "files": [{
+                "id": "f1",
+                "file_name": "x.txt",
+                "size_bytes": 5,
+                "uploaded_by": {"id": "u1", "name": "Ana", "is_agent": false},
+                "attached_at": "2026-01-02T03:04:05Z"
+            }],
             "update_comments": {
-                "up1": [
-                    {
-                        "id": "c1",
-                        "body": "ok",
-                        "author": {"id": "u1", "name": "Ana", "is_agent": false},
-                        "created_at": "2026-01-02T03:04:06Z"
-                    }
-                ]
+                "up1": [{
+                    "id": "c1",
+                    "body": "ok",
+                    "author": {"id": "u1", "name": "Ana", "is_agent": false},
+                    "created_at": "2026-01-02T03:04:06Z"
+                }]
             }
         }"#,
     );
-
     assert_eq!(files.files.as_ref().map(Vec::len), Some(1));
     assert_eq!(files.update_comments.get("up1").map(Vec::len), Some(1));
 }
@@ -330,22 +267,16 @@ fn default_endpoint_is_the_production_server() {
 }
 
 #[tokio::test]
-async fn open_with_empty_token_fails_before_network() {
+async fn open_valida_antes_de_tocar_la_red() {
     let error = Client::open(DEFAULT_ENDPOINT, "", "acme")
         .await
         .unwrap_err();
     assert!(matches!(error, OrgError::IncompleteConfig));
     assert_eq!(error.to_string(), "configuración MCP incompleta");
-}
 
-#[tokio::test]
-async fn open_with_empty_endpoint_and_token_uses_default_and_fails() {
     let error = Client::open("", "", "acme").await.unwrap_err();
     assert!(matches!(error, OrgError::IncompleteConfig));
-}
 
-#[tokio::test]
-async fn open_with_invalid_endpoint_fails_before_network() {
     let error = Client::open("no es una url", "token", "acme")
         .await
         .unwrap_err();

@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_rejects_empty_prompt() {
+    async fn task_rechaza_prompt_vacio_o_grande() {
         let proveedor = Arc::new(ProveedorFalso::nuevo(Vec::new()));
         let task = Subagent::new(como_proveedor(&proveedor), "m");
 
@@ -291,19 +291,10 @@ mod tests {
                 .expect_err("un prompt vacío no puede correr");
             assert_eq!(error.to_string(), "falta el prompt del subagente");
         }
-        assert_eq!(proveedor.llamadas(), 0);
-    }
-
-    #[tokio::test]
-    async fn task_rejects_oversized_prompt() {
-        let proveedor = Arc::new(ProveedorFalso::nuevo(Vec::new()));
-        let task = Subagent::new(como_proveedor(&proveedor), "m");
-
         let error = task
             .run(json!({"prompt": "x".repeat(MAX_PROMPT + 1)}))
             .await
             .expect_err("un prompt de más de 8 KiB no puede correr");
-
         assert_eq!(
             error.to_string(),
             "el prompt del subagente pasa el tope de 8192 bytes"
@@ -381,8 +372,17 @@ mod tests {
         }
     }
 
+    fn investiga() -> Vec<Message> {
+        vec![Message {
+            role: "user".to_owned(),
+            content: "investiga".to_owned(),
+            ..Message::default()
+        }]
+    }
+
     /// El consumo del subagente entra en el uso del padre: el arnés lo guarda
-    /// en la sesión y deriva de ahí el coste (issue #126).
+    /// en la sesión y deriva de ahí el coste (issue #126). El plazo del padre
+    /// no pierde lo ya gastado.
     #[tokio::test]
     async fn task_suma_su_consumo_al_uso_del_padre() {
         let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
@@ -399,16 +399,7 @@ mod tests {
         runner.mode = Some(Mode::ReadOnly);
         runner.tools = vec![Arc::new(task)];
 
-        let (_, resultado) = runner
-            .run(
-                &[Message {
-                    role: "user".to_owned(),
-                    content: "investiga".to_owned(),
-                    ..Message::default()
-                }],
-                &CancelToken::new(),
-            )
-            .await;
+        let (_, resultado) = runner.run(&investiga(), &CancelToken::new()).await;
 
         assert!(resultado.is_ok(), "Run falló: {resultado:?}");
         assert_eq!(runner.usage.prompt, 100, "el prompt del subagente falta");
@@ -452,8 +443,33 @@ mod tests {
         );
     }
 
+    /// Ese consumo agota el presupuesto del turno y el hermano que corre
+    /// después no abre otra llamada (issue #126).
     #[tokio::test]
-    async fn task_no_abre_otra_llamada_si_el_hermano_agoto_el_cupo() {
+    async fn task_agota_el_presupuesto_y_frena_a_sus_hermanos() {
+        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
+            Paso::Responde(respuesta_task()),
+            Paso::Responde(ChatReply {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                ..respuesta_texto("resumen del subagente")
+            }),
+            Paso::Responde(respuesta_herramienta("t2", "nada")),
+        ]));
+        let task = Subagent::new(como_proveedor(&proveedor), "modelo-hijo");
+        let mut runner = Runner::new(como_proveedor(&proveedor), "m");
+        runner.mode = Some(Mode::ReadOnly);
+        runner.tools = vec![Arc::new(task)];
+        runner.max_tokens = 100;
+
+        let (_, resultado) = runner.run(&investiga(), &CancelToken::new()).await;
+
+        let Err(RunnerError::PresupuestoAgotado { max, usados }) = resultado else {
+            panic!("el consumo del subagente debía agotar el presupuesto: {resultado:?}");
+        };
+        assert_eq!(max, 100);
+        assert_eq!(usados, 120, "el presupuesto ignoró al subagente");
+
         let mut padre = respuesta_task();
         padre.message.tool_calls = Some(vec![
             ToolCall {
@@ -483,16 +499,7 @@ mod tests {
         runner.tools = vec![Arc::new(task)];
         runner.max_tokens = 10;
 
-        let (hist, resultado) = runner
-            .run(
-                &[Message {
-                    role: "user".to_owned(),
-                    content: "investiga".to_owned(),
-                    ..Message::default()
-                }],
-                &CancelToken::new(),
-            )
-            .await;
+        let (hist, resultado) = runner.run(&investiga(), &CancelToken::new()).await;
 
         assert!(matches!(
             resultado,
@@ -519,41 +526,5 @@ mod tests {
             herramientas[1].content,
             "error: se agotó el presupuesto de tokens de la conversación"
         );
-    }
-
-    /// Ese mismo consumo cuenta para el presupuesto del turno (issue #126).
-    #[tokio::test]
-    async fn task_el_consumo_agota_el_presupuesto_del_padre() {
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            Paso::Responde(respuesta_task()),
-            Paso::Responde(ChatReply {
-                prompt_tokens: 100,
-                completion_tokens: 20,
-                ..respuesta_texto("resumen del subagente")
-            }),
-            Paso::Responde(respuesta_herramienta("t2", "nada")),
-        ]));
-        let task = Subagent::new(como_proveedor(&proveedor), "modelo-hijo");
-        let mut runner = Runner::new(como_proveedor(&proveedor), "m");
-        runner.mode = Some(Mode::ReadOnly);
-        runner.tools = vec![Arc::new(task)];
-        runner.max_tokens = 100;
-
-        let (_, resultado) = runner
-            .run(
-                &[Message {
-                    role: "user".to_owned(),
-                    content: "investiga".to_owned(),
-                    ..Message::default()
-                }],
-                &CancelToken::new(),
-            )
-            .await;
-
-        let Err(RunnerError::PresupuestoAgotado { max, usados }) = resultado else {
-            panic!("el consumo del subagente debía agotar el presupuesto: {resultado:?}");
-        };
-        assert_eq!(max, 100);
-        assert_eq!(usados, 120, "el presupuesto ignoró al subagente");
     }
 }

@@ -52,11 +52,19 @@ impl Ventana {
                 if crate::navegador::navegacion_permitida(&origen, &destino) {
                     return true;
                 }
-                let _ = crate::navegador::abrir(&destino);
+                if crate::navegador::es_externa_segura(&destino) {
+                    std::thread::spawn(move || {
+                        let _ = crate::navegador::abrir(&destino);
+                    });
+                }
                 false
             })
             .with_new_window_req_handler(|destino, _| {
-                let _ = crate::navegador::abrir(&destino);
+                if crate::navegador::es_externa_segura(&destino) {
+                    std::thread::spawn(move || {
+                        let _ = crate::navegador::abrir(&destino);
+                    });
+                }
                 wry::NewWindowResponse::Deny
             });
 
@@ -144,6 +152,12 @@ impl Ventana {
     /// Esconde la ventana sin cerrar el proceso.
     pub fn ocultar(&self) {
         self.ventana.set_visible(false);
+    }
+
+    #[cfg(windows)]
+    pub fn hwnd(&self) -> isize {
+        use tao::platform::windows::WindowExtWindows as _;
+        self.ventana.hwnd()
     }
 }
 

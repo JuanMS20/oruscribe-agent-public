@@ -416,11 +416,11 @@ mod tests {
     }
 
     async fn correr(set: &Arc<Set>, args: Value) -> Result<String, String> {
-        let herramientas = set.tools();
+        let herramientas = set.tools_pi();
         let herramienta = herramientas
             .iter()
-            .find(|herramienta| herramienta.spec().name == "local_write_file")
-            .expect("local_write_file registrada");
+            .find(|herramienta| herramienta.spec().name == "write")
+            .expect("write registrada");
         assert_eq!(herramienta.risk(), Some(Risk::Write));
         herramienta
             .run(args)

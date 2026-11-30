@@ -4,7 +4,6 @@
 //! `voice_tts_url`); la clave del proveedor solo viaja si el servidor de voz
 //! vive en el mismo host (`App::clave_de_voz`).
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +74,22 @@ fn cliente_de_voz() -> Result<reqwest::Client, ErrorRuta> {
         .map_err(|error| ErrorRuta::Lectura(error.to_string()))
 }
 
+#[derive(Clone)]
+pub(crate) struct ClienteVoz(Option<reqwest::Client>);
+
+impl ClienteVoz {
+    pub(crate) fn nuevo() -> Self {
+        Self(cliente_de_voz().ok())
+    }
+
+    fn obtener(&self) -> Result<reqwest::Client, ErrorRuta> {
+        match &self.0 {
+            Some(cliente) => Ok(cliente.clone()),
+            None => cliente_de_voz(),
+        }
+    }
+}
+
 async fn leer_respuesta(mut respuesta: reqwest::Response) -> Result<Vec<u8>, ErrorRuta> {
     let mut datos = Vec::new();
     let mut excedido = false;
@@ -120,9 +135,15 @@ struct EntradaLectura {
     text: String,
 }
 
-async fn transcribir(app: &App, audio: &[u8], nombre: &str) -> Result<String, ErrorRuta> {
+async fn transcribir(
+    app: &App,
+    cliente: &reqwest::Client,
+    audio: &[u8],
+    nombre: &str,
+) -> Result<String, ErrorRuta> {
     let cfg = ConfigVoz::desde(app);
-    if cfg.stt_url.trim().is_empty() {
+    let stt_url = cfg.stt_url.trim();
+    if stt_url.is_empty() {
         return Err(ErrorRuta::Invalido(SIN_DICTADO.to_owned()));
     }
     let modelo = if cfg.stt_model.is_empty() {
@@ -140,8 +161,8 @@ async fn transcribir(app: &App, audio: &[u8], nombre: &str) -> Result<String, Er
         formulario = formulario.text("language", cfg.locale);
     }
 
-    let url = endpoint_de_voz(&cfg.stt_url, "audio/transcriptions");
-    let mut peticion = cliente_de_voz()?.post(&url).multipart(formulario);
+    let url = endpoint_de_voz(stt_url, "audio/transcriptions");
+    let mut peticion = cliente.post(&url).multipart(formulario);
     if let Some(clave) = app.clave_de_voz(&url) {
         peticion = peticion.bearer_auth(clave);
     }
@@ -165,13 +186,18 @@ async fn transcribir(app: &App, audio: &[u8], nombre: &str) -> Result<String, Er
     Ok(texto)
 }
 
-async fn hablar(app: &App, texto: &str) -> Result<(Vec<u8>, String), ErrorRuta> {
+async fn hablar(
+    app: &App,
+    cliente: &reqwest::Client,
+    texto: &str,
+) -> Result<(Vec<u8>, String), ErrorRuta> {
     let texto = texto.trim();
     if texto.is_empty() {
         return Err(ErrorRuta::Invalido("no hay texto para leer".to_owned()));
     }
     let cfg = ConfigVoz::desde(app);
-    if cfg.tts_url.is_empty() {
+    let tts_url = cfg.tts_url.trim();
+    if tts_url.is_empty() {
         return Err(ErrorRuta::Invalido(SIN_LECTURA.to_owned()));
     }
     let texto: String = texto.chars().take(TOPE_TEXTO).collect();
@@ -193,8 +219,8 @@ async fn hablar(app: &App, texto: &str) -> Result<(Vec<u8>, String), ErrorRuta> 
     }))
     .map_err(|error| ErrorRuta::Lectura(error.to_string()))?;
 
-    let url = endpoint_de_voz(&cfg.tts_url, "audio/speech");
-    let mut peticion = cliente_de_voz()?
+    let url = endpoint_de_voz(tts_url, "audio/speech");
+    let mut peticion = cliente
         .post(&url)
         .header(header::CONTENT_TYPE, "application/json")
         .body(cuerpo);
@@ -219,19 +245,17 @@ async fn hablar(app: &App, texto: &str) -> Result<(Vec<u8>, String), ErrorRuta> 
     Ok((audio, tipo))
 }
 
-fn nombre_base(nombre: &str) -> String {
-    Path::new(nombre)
-        .file_name()
-        .map(|parte| parte.to_string_lossy().into_owned())
-        .unwrap_or_else(|| nombre.to_owned())
-}
-
 pub(crate) async fn transcribir_ruta(
     AxumState(app): AxumState<Arc<App>>,
+    cliente: Option<axum::Extension<ClienteVoz>>,
     request: Request,
 ) -> Result<Response, ErrorRuta> {
+    let http = match cliente {
+        Some(axum::Extension(wrapper)) => wrapper.obtener()?,
+        None => cliente_de_voz()?,
+    };
     let (audio, nombre) = leer_audio(request).await?;
-    let texto = transcribir(&app, &audio, &nombre).await?;
+    let texto = transcribir(&app, &http, &audio, &nombre).await?;
     Ok(write_json(StatusCode::OK, &json!({ "text": texto })))
 }
 
@@ -251,7 +275,7 @@ async fn leer_audio(request: Request) -> Result<(Vec<u8>, String), ErrorRuta> {
     let mut encontrado = None;
     while let Some(mut campo) = multipart.next_field().await.map_err(|_| error_audio())? {
         let nombre_campo = campo.name().unwrap_or_default().to_owned();
-        let nombre_archivo = campo.file_name().map(nombre_base);
+        let nombre_archivo = campo.file_name().map(crate::nombre_base_archivo);
         let mut datos = Vec::new();
         while let Some(trozo) = campo.chunk().await.map_err(|_| error_audio())? {
             datos.extend_from_slice(&trozo);
@@ -269,11 +293,16 @@ async fn leer_audio(request: Request) -> Result<(Vec<u8>, String), ErrorRuta> {
 
 pub(crate) async fn hablar_ruta(
     AxumState(app): AxumState<Arc<App>>,
+    cliente: Option<axum::Extension<ClienteVoz>>,
     body: Body,
 ) -> Result<Response, ErrorRuta> {
+    let http = match cliente {
+        Some(axum::Extension(wrapper)) => wrapper.obtener()?,
+        None => cliente_de_voz()?,
+    };
     let entrada: Option<EntradaLectura> = decode(body).await?;
     let texto = entrada.unwrap_or_default().text;
-    let (audio, tipo) = hablar(&app, &texto).await?;
+    let (audio, tipo) = hablar(&app, &http, &texto).await?;
     let mut respuesta = Response::new(Body::from(audio));
     *respuesta.status_mut() = StatusCode::OK;
     let tipo =

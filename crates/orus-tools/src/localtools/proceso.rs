@@ -176,17 +176,13 @@ mod tests {
             arbol.is_some(),
             "no se pudo asignar el proceso al Job Object"
         );
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(300));
         super::kill_tree(arbol.as_ref(), hijo.id());
         let _ = hijo.wait();
         if let Some(arbol) = arbol {
             arbol.close();
         }
-        std::thread::sleep(Duration::from_secs(4));
-        assert!(
-            !marca.exists(),
-            "el hijo siguió vivo después de TerminateJobObject"
-        );
+        super::super::espera::afirmar_quieta(&marca);
     }
 
     #[cfg(unix)]
@@ -197,16 +193,12 @@ mod tests {
         let mut hijo = lanzar_familia(&marca);
         let arbol = super::attach_tree(hijo.id());
         assert!(arbol.is_none(), "Unix no usa árbol");
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(300));
         super::kill_tree(arbol.as_ref(), hijo.id());
         let _ = hijo.wait();
         if let Some(arbol) = arbol {
             arbol.close();
         }
-        std::thread::sleep(Duration::from_secs(4));
-        assert!(
-            !marca.exists(),
-            "el hijo siguió vivo después de matar el grupo de procesos"
-        );
+        super::super::espera::afirmar_quieta(&marca);
     }
 }

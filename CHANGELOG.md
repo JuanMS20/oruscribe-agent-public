@@ -1,5 +1,27 @@
 # Cambios por versión
 
+## 0.9.0
+
+Sin migración de datos. Backend: sin cambios de contrato HTTP/MCP.
+
+- Linux: `--uninstall` desinstalaba y después abría la app, así que el proceso no terminaba y el instalador esperaba para siempre. Ahora desinstala y sale.
+- Linux: al desinstalar se limpia el autostart solo si pertenece a esa misma copia; una copia portátil ya no deja lanzadores huérfanos ni borra el arranque de otra instalación.
+- Linux: el paquete publicable sale únicamente del workflow `Release Linux` en `ubuntu-22.04` (glibc 2.35), con un gate que falla si la base sube; prueba semanal en Debian 12, Fedora y Arch. Nuevo `scripts/test-install-linux.sh`: instala, humo de la copia instalada, desinstala y rechaza un paquete con glibc inalcanzable.
+- Arranque: clientes TLS y lecturas del llavero perezosos; el servidor pasa de ~110/134 ms a ~1-2/14-17 ms hasta quedar escuchando.
+- Pruebas: un binario de integración por crate (26 → 2) y 60 binarios de test en total; suite en caliente ~29-32 s. Poda del toolset legacy (`local_*`, `Toolset::Full`, campos CLI de `Turno` y aprobación por stdin) y de tests duplicados.
+- Rendimiento de UI: el chat refresca con 1 petición en vez de 20, `renderMessages` baja de ~314 ms a 56-64 ms con 1000 mensajes, el sondeo del agente pasa de 150 a 50 req/min y un refresco repinta 2 veces en vez de 7.
+- Desarrollo: `-j 8` para el ciclo incremental (release 13 min → 2 min); `AGENTS.md` actualizado.
+
+## 0.8.8
+
+Sin migración de datos. Backend: sin cambios.
+
+- Agente: el botón «Añadir carpeta» vuelve a funcionar; faltaba importar `pickFolderPath` y una prueba de regresión cubre el flujo.
+- Frontend: separación por dominios sin cambiar rutas, eventos ni permisos; un gate detecta exports usados sin importar.
+- Pruebas: humo de las 12 vistas en navegador real y humo autenticado con sesión y organización falsas, ambos en el CI de Windows.
+- Empaquetado: instalador NSIS probado sobre la instalación real; Linux reconstruido y humo de ventana con WebKit.
+- Publicación: 0.8.8 sin Authenticode por la misma limitación de 0.8.7; se mantienen la firma Ed25519, el DSN y la verificación de hashes.
+
 ## 0.8.7
 
 Sin migración de datos. Backend: sin cambios.

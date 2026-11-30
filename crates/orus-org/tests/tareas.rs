@@ -1,90 +1,19 @@
-//! Tests de contrato de tareas, metas, periodos, actividad y equipos.
-//!
-//! El fake implementa [`ToolCaller`] en vez de abrir un servidor MCP: lo que se
-//! prueba es el nombre de la herramienta y los argumentos que arma el port.
+//! Contrato de tareas, metas, periodos, actividad y equipos.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+mod comun;
 
 use chrono::{DateTime, Duration, Utc};
-use orus_org::tareas::{self};
-use orus_org::{JsonObject, OrgError, Result, Status, ToolCaller};
+use orus_org::{OrgError, PeriodInput, Status, TaskInput, tareas};
 use serde_json::{Value, json};
 
-#[derive(Debug)]
-enum Answer {
-    Text(String),
-    Error(String),
-}
-
-struct Fake {
-    answers: Mutex<VecDeque<Answer>>,
-    calls: Mutex<Vec<(String, JsonObject)>>,
-}
-
-impl Fake {
-    fn texto(answers: &[&str]) -> Self {
-        Self::with(
-            answers
-                .iter()
-                .map(|answer| Answer::Text((*answer).to_owned()))
-                .collect(),
-        )
-    }
-
-    fn with(answers: Vec<Answer>) -> Self {
-        Self {
-            answers: Mutex::new(answers.into()),
-            calls: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn calls(&self) -> Vec<(String, JsonObject)> {
-        self.calls.lock().expect("mutex de llamadas").clone()
-    }
-}
-
-impl ToolCaller for Fake {
-    async fn call(&self, name: &str, args: JsonObject) -> Result<String> {
-        let name = name.to_owned();
-        self.calls
-            .lock()
-            .expect("mutex de llamadas")
-            .push((name.clone(), args));
-        match self
-            .answers
-            .lock()
-            .expect("mutex de respuestas")
-            .pop_front()
-        {
-            Some(Answer::Text(text)) => Ok(text),
-            Some(Answer::Error(message)) => Err(OrgError::Tool {
-                tool: name,
-                message,
-            }),
-            None => Err(OrgError::Tool {
-                tool: name,
-                message: "sin respuesta guionada".to_owned(),
-            }),
-        }
-    }
-}
-
-fn assert_call(calls: &[(String, JsonObject)], index: usize, tool: &str, expected: Value) {
-    let (name, args) = &calls[index];
-    assert_eq!(name, tool, "herramienta de la llamada {index}");
-    assert_eq!(
-        Value::Object(args.clone()),
-        expected,
-        "argumentos de la llamada {index}"
-    );
-}
+use comun::{Fake, assert_llamadas};
 
 #[tokio::test]
-async fn goals_normaliza_progreso_y_celdas() {
+async fn goals_normaliza_progreso_y_no_inventa_celdas() {
     // pct y progress_pct son el mismo dato con dos nombres; my_tasks llena las
     // celdas solo cuando el servidor no las manda.
-    let fake = Fake::texto(&[r#"{"goals": [
+    let fake = Fake::texto(&[
+        r#"{"goals": [
             {"id": "g1", "progress_pct": 0, "pct": 60},
             {"id": "g2", "progress_pct": 40, "pct": 0},
             {"id": "g3", "mode": "auto", "my_tasks": [
@@ -92,84 +21,114 @@ async fn goals_normaliza_progreso_y_celdas() {
                 {"id": "t2", "status": "pending"},
                 {"id": "t3", "status": "done"}
             ]}
-        ]}"#]);
+        ]}"#,
+        r#"{"goals": [
+            {"id": "g1", "mode": "auto", "cells_total": 0, "cells_done": 0, "my_tasks": [
+                {"id": "t1", "status": "done"},
+                {"id": "t2", "status": "pending"}
+            ]}
+        ]}"#,
+        r#"{"goals": [
+            {"id": "g1", "mode": "manual", "my_tasks": [
+                {"id": "t1", "status": "done"},
+                {"id": "t2", "status": "done"}
+            ]}
+        ]}"#,
+    ]);
 
     let goals = tareas::goals(&fake).await.unwrap();
+    assert_eq!((goals[0].progress_pct, goals[0].percent), (60.0, 60.0));
+    assert_eq!((goals[1].progress_pct, goals[1].percent), (40.0, 40.0));
+    assert_eq!((goals[2].cells_done, goals[2].cells_total), (2, 3));
 
-    assert_eq!(goals[0].progress_pct, 60.0);
-    assert_eq!(goals[0].percent, 60.0);
-    assert_eq!(goals[1].progress_pct, 40.0);
-    assert_eq!(goals[1].percent, 40.0);
-    assert_eq!(goals[2].cells_total, 3);
-    assert_eq!(goals[2].cells_done, 2);
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(&calls, 0, "list_goals", json!({}));
+    let explicitos = tareas::goals(&fake).await.unwrap();
+    assert_eq!(
+        (explicitos[0].cells_done, explicitos[0].cells_total),
+        (0, 0),
+        "cero explícito no es campo ausente"
+    );
+    let manual = tareas::goals(&fake).await.unwrap();
+    assert_eq!(
+        (manual[0].cells_done, manual[0].cells_total),
+        (0, 0),
+        "en modo manual las celdas no se deducen"
+    );
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            ("list_goals", json!({})),
+            ("list_goals", json!({})),
+            ("list_goals", json!({})),
+        ],
+    );
 }
 
 #[tokio::test]
 async fn goals_cae_a_get_my_goals_si_list_goals_falla() {
-    let fake = Fake::with(vec![
-        Answer::Error("no existe".to_owned()),
-        Answer::Text(r#"{"goals": [{"id": "g1", "pct": 25}]}"#.to_owned()),
+    let fake = comun::Fake::with(vec![
+        comun::Answer::Error("no existe".to_owned()),
+        comun::Answer::Text(r#"{"goals": [{"id": "g1", "pct": 25}]}"#.to_owned()),
     ]);
 
     let goals = tareas::goals(&fake).await.unwrap();
-
-    assert_eq!(goals.len(), 1);
-    assert_eq!(goals[0].progress_pct, 25.0);
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 2);
-    assert_call(&calls, 0, "list_goals", json!({}));
-    assert_call(&calls, 1, "get_my_goals", json!({}));
+    assert_eq!((goals.len(), goals[0].progress_pct), (1, 25.0));
+    assert_llamadas(
+        &fake.calls(),
+        &[("list_goals", json!({})), ("get_my_goals", json!({}))],
+    );
 }
 
 #[tokio::test]
-async fn goal_detail_rellena_del_nivel_superior() {
-    let fake = Fake::texto(&[r#"{
-        "goal": {"id": "g1", "needs_attention": false},
-        "progress_pct": 55,
-        "cells_done": 2,
-        "cells_total": 5,
-        "mode": "manual",
-        "per_worker": [{"pct": 40, "done": 2, "name": "Ana", "total": 5, "worker_id": "u1"}],
-        "needs_attention": true
-    }"#]);
+async fn goal_detail_rellena_del_nivel_superior_y_no_pisa_lo_de_la_meta() {
+    let fake = Fake::texto(&[
+        r#"{
+            "goal": {"id": "g1", "needs_attention": false},
+            "progress_pct": 55,
+            "cells_done": 2,
+            "cells_total": 5,
+            "mode": "manual",
+            "per_worker": [{"pct": 40, "done": 2, "name": "Ana", "total": 5, "worker_id": "u1"}],
+            "needs_attention": true
+        }"#,
+        r#"{
+            "goal": {"id": "g1", "progress_pct": 70, "cells_done": 7, "cells_total": 10,
+                     "mode": "auto", "per_worker": [{"pct": 1, "done": 1, "name": "B", "total": 1, "worker_id": "u2"}]},
+            "progress_pct": 10,
+            "cells_done": 1,
+            "cells_total": 10,
+            "mode": "manual",
+            "needs_attention": false
+        }"#,
+    ]);
 
     let detail = tareas::goal_detail(&fake, "g1").await.unwrap();
-
-    assert_eq!(detail.goal.progress_pct, 55.0);
-    assert_eq!(detail.goal.percent, 55.0);
-    assert_eq!(detail.goal.cells_done, 2);
-    assert_eq!(detail.goal.cells_total, 5);
-    assert_eq!(detail.goal.mode, "manual");
+    assert_eq!(
+        (
+            detail.goal.progress_pct,
+            detail.goal.percent,
+            detail.goal.cells_done,
+            detail.goal.cells_total,
+            detail.goal.mode.as_str()
+        ),
+        (55.0, 55.0, 2, 5, "manual")
+    );
     assert_eq!(detail.goal.per_worker.as_ref().map(Vec::len), Some(1));
     assert!(detail.goal.needs_attention);
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(&calls, 0, "get_goal", json!({"goal_id": "g1"}));
-}
 
-#[tokio::test]
-async fn goal_detail_no_pisa_lo_que_ya_trae_la_meta() {
-    let fake = Fake::texto(&[r#"{
-        "goal": {"id": "g1", "progress_pct": 70, "cells_done": 7, "cells_total": 10,
-                 "mode": "auto", "per_worker": [{"pct": 1, "done": 1, "name": "B", "total": 1, "worker_id": "u2"}]},
-        "progress_pct": 10,
-        "cells_done": 1,
-        "cells_total": 10,
-        "mode": "manual",
-        "needs_attention": false
-    }"#]);
-
-    let detail = tareas::goal_detail(&fake, "g1").await.unwrap();
-
-    assert_eq!(detail.goal.progress_pct, 70.0);
-    assert_eq!(detail.goal.cells_done, 7);
-    assert_eq!(detail.goal.cells_total, 10);
-    assert_eq!(detail.goal.mode, "auto");
+    let propio = tareas::goal_detail(&fake, "g1").await.unwrap();
     assert_eq!(
-        detail
+        (
+            propio.goal.progress_pct,
+            propio.goal.cells_done,
+            propio.goal.cells_total,
+            propio.goal.mode.as_str()
+        ),
+        (70.0, 7, 10, "auto"),
+        "la meta no se pisa con el nivel superior"
+    );
+    assert_eq!(
+        propio
             .goal
             .per_worker
             .as_ref()
@@ -182,28 +141,29 @@ async fn goal_detail_no_pisa_lo_que_ya_trae_la_meta() {
             worker_id: "u2".to_owned(),
         })
     );
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            ("get_goal", json!({"goal_id": "g1"})),
+            ("get_goal", json!({"goal_id": "g1"})),
+        ],
+    );
 }
 
 #[tokio::test]
-async fn periods_pide_list_periods_sin_argumentos() {
-    let fake = Fake::texto(&[r#"{"periods": [{"id": "p1", "name": "Sprint 1"}]}"#]);
+async fn periodos_arman_los_argumentos_y_validan() {
+    let fake = Fake::texto(&[
+        r#"{"periods": [{"id": "p1", "name": "Sprint 1"}]}"#,
+        r#"{"period": {"id": "p1", "name": "Sprint 1"}}"#,
+    ]);
 
     let periods = tareas::periods(&fake).await.unwrap();
-
-    assert_eq!(periods.len(), 1);
     assert_eq!(periods[0].name, "Sprint 1");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(&calls, 0, "list_periods", json!({}));
-}
-
-#[tokio::test]
-async fn create_period_recorta_el_nombre_y_omite_opcionales_vacios() {
-    let fake = Fake::texto(&[r#"{"period": {"id": "p1", "name": "Sprint 1"}}"#]);
 
     let period = tareas::create_period(
         &fake,
-        &orus_org::PeriodInput {
+        &PeriodInput {
             name: "  Sprint 1  ".to_owned(),
             start_date: "2026-11-01".to_owned(),
             end_date: "2026-11-15".to_owned(),
@@ -213,54 +173,70 @@ async fn create_period_recorta_el_nombre_y_omite_opcionales_vacios() {
     )
     .await
     .unwrap();
-
     assert_eq!(period.id, "p1");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(
-        &calls,
-        0,
-        "create_period",
-        json!({"name": "Sprint 1", "start_date": "2026-11-01", "end_date": "2026-11-15", "team_id": "t1"}),
-    );
-}
-
-#[tokio::test]
-async fn create_period_exige_nombre_inicio_y_fin() {
-    let fake = Fake::texto(&[]);
 
     let error = tareas::create_period(
         &fake,
-        &orus_org::PeriodInput {
+        &PeriodInput {
             name: "   ".to_owned(),
             start_date: "2026-11-01".to_owned(),
             end_date: "2026-11-15".to_owned(),
-            ..orus_org::PeriodInput::default()
+            ..PeriodInput::default()
         },
     )
     .await
     .unwrap_err();
-
     assert_eq!(
         error.to_string(),
         "el periodo necesita nombre, inicio y fin"
     );
-    assert!(fake.calls().is_empty());
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            ("list_periods", json!({})),
+            (
+                "create_period",
+                json!({"name": "Sprint 1", "start_date": "2026-11-01", "end_date": "2026-11-15", "team_id": "t1"}),
+            ),
+        ],
+    );
 }
 
 #[tokio::test]
-async fn activity_usa_siete_dias_y_limite_por_defecto() {
-    let fake = Fake::texto(&[r#"{"events": [{"type": "task_updated"}]}"#]);
+async fn actividad_usa_siete_dias_y_respeta_el_limite() {
+    let fake = Fake::texto(&[
+        r#"{"events": [{"type": "task_updated"}], "count": 1, "total": 9, "has_more": true, "truncated": true, "next_offset": 1}"#,
+        r#"{"events": []}"#,
+    ]);
 
-    let events = tareas::activity(&fake, None, 0).await.unwrap();
+    let page = tareas::activity(&fake, None, 0).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    let valor = serde_json::to_value(&page).unwrap();
+    assert_eq!(
+        (
+            valor["has_more"].clone(),
+            valor["truncated"].clone(),
+            valor["next_offset"].clone(),
+            valor["total"].clone()
+        ),
+        (json!(true), json!(true), json!(1), json!(9))
+    );
 
-    assert_eq!(events.items.len(), 1);
+    let since = DateTime::parse_from_rfc3339("2026-11-04T19:06:42-05:00")
+        .unwrap()
+        .with_timezone(&Utc);
+    tareas::activity(&fake, Some(since), 100).await.unwrap();
+
     let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    let args = &calls[0].1;
     assert_eq!(calls[0].0, "get_activity");
-    assert_eq!(args.get("limit").and_then(Value::as_u64), Some(50));
-    let since = DateTime::parse_from_rfc3339(
+    let args = &calls[0].1;
+    assert_eq!(
+        args.get("limit").and_then(Value::as_u64),
+        Some(50),
+        "limit fuera de rango usa el de por defecto"
+    );
+    let desde = DateTime::parse_from_rfc3339(
         args.get("since")
             .and_then(Value::as_str)
             .expect("since de actividad"),
@@ -268,28 +244,14 @@ async fn activity_usa_siete_dias_y_limite_por_defecto() {
     .expect("since rfc3339")
     .with_timezone(&Utc);
     assert!(
-        (since - (Utc::now() - Duration::days(7)))
+        (desde - (Utc::now() - Duration::days(7)))
             .num_seconds()
             .abs()
             <= 5
     );
-}
-
-#[tokio::test]
-async fn activity_manda_since_en_utc_y_respeta_el_limite() {
-    let fake = Fake::texto(&[r#"{"events": []}"#]);
-    let since = DateTime::parse_from_rfc3339("2026-11-04T19:06:42-05:00")
-        .unwrap()
-        .with_timezone(&Utc);
-
-    tareas::activity(&fake, Some(since), 100).await.unwrap();
-
-    let calls = fake.calls();
-    assert_call(
-        &calls,
-        0,
-        "get_activity",
-        json!({"since": "2026-11-05T00:06:42Z", "limit": 100}),
+    assert_eq!(
+        Value::Object(calls[1].1.clone()),
+        json!({"since": "2026-11-05T00:06:42Z", "limit": 100})
     );
 }
 
@@ -300,37 +262,50 @@ async fn decisions_recorta_la_busqueda_y_ajusta_el_limite() {
     tareas::decisions(&fake, "  meta  ", 0).await.unwrap();
     tareas::decisions(&fake, "   ", 51).await.unwrap();
 
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 2);
-    assert_call(
-        &calls,
-        0,
-        "search_decisions",
-        json!({"limit": 20, "query": "meta"}),
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            ("search_decisions", json!({"limit": 20, "query": "meta"})),
+            ("search_decisions", json!({"limit": 20})),
+        ],
     );
-    assert_call(&calls, 1, "search_decisions", json!({"limit": 20}));
 }
 
 #[tokio::test]
-async fn team_status_pide_get_team_status_sin_argumentos() {
-    let fake = Fake::texto(&[r#"{"teams": [{"id": "t1", "name": "Equipo"}]}"#]);
+async fn equipos_y_menciones_arman_los_argumentos() {
+    let fake = Fake::texto(&[
+        r#"{"teams": [{"id": "t1", "name": "Equipo"}]}"#,
+        r#"{"mentions": [{"id": "m1", "body": "hola"}], "count": 1, "total": 8, "has_more": true, "next_offset": 1}"#,
+    ]);
 
     let teams = tareas::team_status(&fake).await.unwrap();
-
-    assert_eq!(teams.len(), 1);
     assert_eq!(teams[0].name, "Equipo");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(&calls, 0, "get_team_status", json!({}));
+    let mentions = tareas::mentions(&fake).await.unwrap();
+    assert_eq!(mentions.items[0].body, "hola");
+    assert_eq!(
+        (mentions.has_more, mentions.next_offset, mentions.total),
+        (true, 1, 8)
+    );
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            ("get_team_status", json!({})),
+            ("get_my_mentions", json!({})),
+        ],
+    );
 }
 
 #[tokio::test]
-async fn create_task_arma_los_argumentos_completos() {
-    let fake = Fake::texto(&[r#"{"task": {"id": "t1", "title": "Portar"}}"#]);
+async fn create_task_arma_los_argumentos_y_valida() {
+    let fake = Fake::texto(&[
+        r#"{"task": {"id": "t1", "title": "Portar"}}"#,
+        r#"{"task": {"id": ""}}"#,
+    ]);
 
     let task = tareas::create_task(
         &fake,
-        &orus_org::TaskInput {
+        &TaskInput {
             title: "  Portar  ".to_owned(),
             description: "  Desde la app  ".to_owned(),
             priority: "high".to_owned(),
@@ -343,83 +318,74 @@ async fn create_task_arma_los_argumentos_completos() {
     )
     .await
     .unwrap();
-
     assert_eq!(task.id, "t1");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(
-        &calls,
-        0,
-        "create_task",
-        json!({
-            "title": "Portar",
-            "description": "Desde la app",
-            "priority": "high",
-            "status": "pending",
-            "due_date": "2026-12-01",
-            "start_date": "2026-11-01",
-            "goal_id": "g1",
-            "subtasks": ["a", "b"]
-        }),
-    );
-}
-
-#[tokio::test]
-async fn create_task_exige_titulo_y_descripcion() {
-    let fake = Fake::texto(&[]);
-
-    let sin_titulo = tareas::create_task(
-        &fake,
-        &orus_org::TaskInput {
-            title: "  ".to_owned(),
-            description: "algo".to_owned(),
-            ..orus_org::TaskInput::default()
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(sin_titulo.to_string(), "la tarea necesita un título");
-
-    let sin_descripcion = tareas::create_task(
-        &fake,
-        &orus_org::TaskInput {
-            title: "algo".to_owned(),
-            description: "  ".to_owned(),
-            ..orus_org::TaskInput::default()
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(
-        sin_descripcion.to_string(),
-        "la tarea necesita una descripción"
-    );
-    assert!(fake.calls().is_empty());
-}
-
-#[tokio::test]
-async fn create_task_rechaza_una_respuesta_sin_tarea() {
-    let fake = Fake::texto(&[r#"{"task": {"id": ""}}"#]);
 
     let error = tareas::create_task(
         &fake,
-        &orus_org::TaskInput {
+        &TaskInput {
             title: "algo".to_owned(),
             description: "algo".to_owned(),
-            ..orus_org::TaskInput::default()
+            ..TaskInput::default()
         },
     )
     .await
     .unwrap_err();
-
     assert_eq!(error.to_string(), "create_task: respuesta sin tarea");
+
+    let vacio = Fake::texto(&[]);
+    let error = tareas::create_task(
+        &vacio,
+        &TaskInput {
+            title: "  ".to_owned(),
+            description: "algo".to_owned(),
+            ..TaskInput::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "la tarea necesita un título");
+    let error = tareas::create_task(
+        &vacio,
+        &TaskInput {
+            title: "algo".to_owned(),
+            description: "  ".to_owned(),
+            ..TaskInput::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "la tarea necesita una descripción");
+    assert!(vacio.calls().is_empty());
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            (
+                "create_task",
+                json!({
+                    "title": "Portar",
+                    "description": "Desde la app",
+                    "priority": "high",
+                    "status": "pending",
+                    "due_date": "2026-12-01",
+                    "start_date": "2026-11-01",
+                    "goal_id": "g1",
+                    "subtasks": ["a", "b"]
+                }),
+            ),
+            (
+                "create_task",
+                json!({"title": "algo", "description": "algo"}),
+            ),
+        ],
+    );
 }
 
 #[tokio::test]
-async fn search_tasks_filtra_el_estado_valido() {
+async fn search_tasks_filtra_el_estado_y_conserva_la_pagina() {
     let fake = Fake::texto(&[
         r#"{"tasks": [{"id": "t1"}]}"#,
-        r#"{"tasks": [{"id": "t2"}]}"#,
+        r#"{"tasks": [{"id": "t2"}], "count": 1, "total": 40, "has_more": true, "truncated": true, "next_offset": 30}"#,
     ]);
 
     let tasks = tareas::search_tasks(&fake, "  login  ", Status::InProgress, 0)
@@ -427,252 +393,98 @@ async fn search_tasks_filtra_el_estado_valido() {
         .unwrap();
     assert_eq!(tasks.items[0].id, "t1");
 
-    let tasks = tareas::search_tasks(&fake, "  ", Status::Unknown("archived".to_owned()), 51)
+    let page = tareas::search_tasks(&fake, "  ", Status::Unknown("archived".to_owned()), 51)
         .await
         .unwrap();
-    assert_eq!(tasks.items[0].id, "t2");
-
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 2);
-    assert_call(
-        &calls,
-        0,
-        "search_tasks",
-        json!({"limit": 30, "query": "login", "status": "in_progress"}),
+    assert_eq!(page.items[0].id, "t2");
+    let valor = serde_json::to_value(&page).unwrap();
+    assert_eq!(
+        (
+            valor["has_more"].clone(),
+            valor["truncated"].clone(),
+            valor["next_offset"].clone()
+        ),
+        (json!(true), json!(true), json!(30))
     );
-    assert_call(&calls, 1, "search_tasks", json!({"limit": 30}));
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            (
+                "search_tasks",
+                json!({"limit": 30, "query": "login", "status": "in_progress"}),
+            ),
+            ("search_tasks", json!({"limit": 30})),
+        ],
+    );
 }
 
 #[tokio::test]
-async fn send_alert_recorta_el_mensaje_y_omite_destinos_vacios() {
+async fn avisos_y_reacciones_arman_sus_argumentos() {
     let fake = Fake::texto(&["{}", "{}"]);
 
     tareas::send_alert(&fake, "risk", "  cuidado  ", "t1", "")
         .await
         .unwrap();
-
-    let calls = fake.calls();
-    assert_call(
-        &calls,
-        0,
-        "send_alert",
-        json!({"type": "risk", "message": "cuidado", "target_team_id": "t1"}),
-    );
+    tareas::react(&fake, "m1", "👍").await.unwrap();
 
     let error = tareas::send_alert(&fake, "risk", "   ", "", "")
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "el aviso está vacío");
-}
-
-#[tokio::test]
-async fn react_exige_mensaje_y_emoji() {
-    let fake = Fake::texto(&["{}"]);
-
-    tareas::react(&fake, "m1", "👍").await.unwrap();
-    let calls = fake.calls();
-    assert_call(
-        &calls,
-        0,
-        "react_to_chat_message",
-        json!({"message_id": "m1", "emoji": "👍"}),
-    );
-
     let error = tareas::react(&fake, "", "👍").await.unwrap_err();
     assert_eq!(error.to_string(), "reacción incompleta");
+
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            (
+                "send_alert",
+                json!({"type": "risk", "message": "cuidado", "target_team_id": "t1"}),
+            ),
+            (
+                "react_to_chat_message",
+                json!({"message_id": "m1", "emoji": "👍"}),
+            ),
+        ],
+    );
 }
 
 #[tokio::test]
-async fn update_context_solo_manda_campos_con_texto_y_mood_valido() {
+async fn update_context_publica_solo_campos_validos() {
     let fake = Fake::texto(&["{}", "{}"]);
 
-    tareas::update_context(&fake, "  foco  ", "blocked", "   ")
+    tareas::update_context(&fake, "  foco  ", "blocked", "  nota  ")
         .await
         .unwrap();
-    tareas::update_context(&fake, "", "on_track", "")
+    tareas::update_context(&fake, "", " on_track ", "")
         .await
         .unwrap();
-
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 2);
-    assert_call(
-        &calls,
-        0,
-        "update_my_context",
-        json!({"current_focus": "foco", "mood_signal": "blocked"}),
-    );
-    assert_call(
-        &calls,
-        1,
-        "update_my_context",
-        json!({"mood_signal": "on_track"}),
-    );
 
     // Un ánimo fuera de la lista es un error claro incluso sin foco ni notas:
     // el contrato cambió con el issue #97 (antes se descartaba en silencio).
-    let error = tareas::update_context(&fake, "  ", "raro", "")
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "ánimo desconocido: \"raro\" (use on_track, at_risk o blocked)"
-    );
-    assert_eq!(fake.calls().len(), 2);
-}
-
-#[tokio::test]
-async fn mentions_pide_get_my_mentions_sin_argumentos() {
-    let fake = Fake::texto(&[r#"{"mentions": [{"id": "m1", "body": "hola"}]}"#]);
-
-    let mentions = tareas::mentions(&fake).await.unwrap();
-
-    assert_eq!(mentions.items.len(), 1);
-    assert_eq!(mentions.items[0].body, "hola");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(&calls, 0, "get_my_mentions", json!({}));
-}
-
-#[tokio::test]
-async fn update_context_con_animo_invalido_no_publica_en_silencio() {
-    // Con foco publicado, un ánimo fuera de la lista se descartaba sin error:
-    // la persona creía publicar su ánimo y el equipo no lo veía (issue #97).
-    let fake = Fake::texto(&["{}"]);
-
     let error = tareas::update_context(&fake, "foco", "raro", "")
         .await
         .unwrap_err();
-
     assert!(matches!(&error, OrgError::InvalidInput(_)), "{error}");
     assert_eq!(
         error.to_string(),
         "ánimo desconocido: \"raro\" (use on_track, at_risk o blocked)"
     );
-    assert!(
-        fake.calls().is_empty(),
-        "no se publica a medias sin el ánimo pedido"
-    );
-}
-
-#[tokio::test]
-async fn update_context_recorta_el_animo() {
-    let fake = Fake::texto(&["{}"]);
-
-    tareas::update_context(&fake, "", " on_track ", "")
-        .await
-        .unwrap();
-
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_call(
-        &calls,
-        0,
-        "update_my_context",
-        json!({"mood_signal": "on_track"}),
-    );
-}
-
-#[tokio::test]
-async fn update_context_todo_vacio_sigue_dando_error() {
-    let fake = Fake::texto(&[]);
 
     let error = tareas::update_context(&fake, "  ", "", "  ")
         .await
         .unwrap_err();
-
     assert_eq!(error.to_string(), "no hay nada que actualizar");
-    assert!(fake.calls().is_empty());
-}
 
-#[tokio::test]
-async fn activity_devuelve_la_paginacion_del_servidor() {
-    let fake = Fake::texto(&[r#"{
-        "events": [{"type": "task_updated"}],
-        "count": 1, "total": 9, "has_more": true, "truncated": true, "next_offset": 1
-    }"#]);
-
-    let page = tareas::activity(&fake, None, 0).await.unwrap();
-    let valor = serde_json::to_value(&page).unwrap();
-
-    assert_eq!(
-        valor["has_more"],
-        json!(true),
-        "faltan páginas de actividad"
+    assert_llamadas(
+        &fake.calls(),
+        &[
+            (
+                "update_my_context",
+                json!({"current_focus": "foco", "notes": "nota", "mood_signal": "blocked"}),
+            ),
+            ("update_my_context", json!({"mood_signal": "on_track"})),
+        ],
     );
-    assert_eq!(valor["truncated"], json!(true), "la lista vino cortada");
-    assert_eq!(
-        valor["next_offset"],
-        json!(1),
-        "dónde pedir la página siguiente"
-    );
-    assert_eq!(valor["count"], json!(1));
-    assert_eq!(valor["total"], json!(9));
-}
-
-#[tokio::test]
-async fn mentions_devuelve_la_paginacion_del_servidor() {
-    let fake = Fake::texto(&[r#"{
-        "mentions": [{"id": "m1", "body": "hola"}],
-        "count": 1, "total": 8, "has_more": true, "truncated": false, "next_offset": 1
-    }"#]);
-
-    let page = tareas::mentions(&fake).await.unwrap();
-    let valor = serde_json::to_value(&page).unwrap();
-
-    assert_eq!(valor["has_more"], json!(true), "faltan menciones");
-    assert_eq!(valor["next_offset"], json!(1));
-    assert_eq!(valor["total"], json!(8));
-}
-
-#[tokio::test]
-async fn search_tasks_devuelve_la_paginacion_del_servidor() {
-    let fake = Fake::texto(&[r#"{
-        "tasks": [{"id": "t1"}],
-        "count": 1, "total": 40, "has_more": true, "truncated": true, "next_offset": 30
-    }"#]);
-
-    let page = tareas::search_tasks(&fake, "", Status::Pending, 30)
-        .await
-        .unwrap();
-    let valor = serde_json::to_value(&page).unwrap();
-
-    assert_eq!(valor["has_more"], json!(true), "la búsqueda está paginada");
-    assert_eq!(valor["truncated"], json!(true));
-    assert_eq!(valor["next_offset"], json!(30));
-}
-
-#[tokio::test]
-async fn goals_no_inventa_celdas_cuando_el_servidor_dice_cero() {
-    let fake = Fake::texto(&[r#"{"goals": [
-        {"id": "g1", "mode": "auto", "cells_total": 0, "cells_done": 0, "my_tasks": [
-            {"id": "t1", "status": "done"},
-            {"id": "t2", "status": "pending"}
-        ]}
-    ]}"#]);
-
-    let goals = tareas::goals(&fake).await.unwrap();
-
-    assert_eq!(
-        goals[0].cells_total, 0,
-        "cero explícito no es campo ausente"
-    );
-    assert_eq!(goals[0].cells_done, 0, "no se inventan celdas hechas");
-}
-
-#[tokio::test]
-async fn goals_no_cuenta_tareas_como_celdas_en_modo_manual() {
-    let fake = Fake::texto(&[r#"{"goals": [
-        {"id": "g1", "mode": "manual", "my_tasks": [
-            {"id": "t1", "status": "done"},
-            {"id": "t2", "status": "done"}
-        ]}
-    ]}"#]);
-
-    let goals = tareas::goals(&fake).await.unwrap();
-
-    assert_eq!(
-        goals[0].cells_total, 0,
-        "en modo manual las celdas no se deducen"
-    );
-    assert_eq!(goals[0].cells_done, 0);
 }

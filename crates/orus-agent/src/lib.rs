@@ -23,6 +23,8 @@ mod runner;
 mod runner_tools;
 mod sse;
 mod subagent;
+#[cfg(test)]
+mod tests_soporte;
 mod types;
 
 pub use anthropic::Anthropic;

@@ -431,6 +431,9 @@ fn dentro_de(raices: &[PathBuf], ruta: &Path) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
 
+#[cfg(test)]
+mod espera;
+
 /// Pruebas del filtro de dispositivos con varias extensiones (issue #94).
 /// Viven acá porque `tests.rs` lo trabaja otro lote. Solo Windows: en Linux
 /// esos nombres son archivos normales (#128).

@@ -188,7 +188,11 @@ impl WakePolicy {
             return false;
         }
         if self.seen.len() >= MAX_VISTOS_DESPERTAR
-            && let Some(vieja) = self.seen.keys().next().copied()
+            && let Some(vieja) = self
+                .seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(clave, _)| *clave)
         {
             self.seen.remove(&vieja);
         }
@@ -236,6 +240,10 @@ impl WakePolicy {
     /// vuelve a entrar para cerrarlo. `None` si no hay nada que ejecutar
     pub fn tomar(&mut self, agent: &dyn Despertador) -> Option<Turno> {
         loop {
+            if !self.enabled {
+                self.queue.clear();
+                return None;
+            }
             if self.active || self.queue.is_empty() {
                 return None;
             }

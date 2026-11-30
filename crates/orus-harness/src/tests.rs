@@ -14,16 +14,9 @@ fn turno_real() -> Turno {
         clave: "clave-falsa".to_owned(),
         proveedor: None,
         programas: Vec::new(),
-        toolset: Toolset::Full,
         max_steps: 0,
-        no_agents_md: false,
-        no_skills: false,
-        yes: false,
-        allow_exec: false,
-        es_tty: false,
-        memoria: None,
         org_tools: Vec::new(),
-        org_note: ORG_NOTE_SIN_SESION.to_owned(),
+        org_note: "sin sesión de Oruscribe; uso solo las herramientas locales.".to_owned(),
         window_tokens: 0,
         max_tokens: 0,
         cost_input_per_mtok: 0.0,
@@ -84,10 +77,10 @@ fn prompt_incluye_instrucciones_y_programas() {
     let cwd = tmp.path().to_str().expect("cwd utf-8");
     let instrucciones = instructions::discover(tmp.path(), false).expect("instrucciones");
     let programas = vec!["git".to_owned(), "cargo".to_owned()];
-    let prompt = prompt_sistema(cwd, &programas, &instrucciones, false, Toolset::Full, true);
+    let prompt = prompt_sistema(cwd, &programas, &instrucciones, false, true);
 
     assert!(
-        prompt.contains("Programas permitidos para local_run_command: git, cargo.\n"),
+        prompt.contains("Programas permitidos para bash: git, cargo.\n"),
         "{prompt}"
     );
     assert!(prompt.contains("regla del proyecto"), "{prompt}");
@@ -105,7 +98,7 @@ fn prompt_incluye_instrucciones_y_programas() {
         pos_programas < pos_instrucciones,
         "los programas van antes de las instrucciones: {prompt}"
     );
-    let con_org = prompt_sistema(cwd, &programas, &instrucciones, true, Toolset::Full, true);
+    let con_org = prompt_sistema(cwd, &programas, &instrucciones, true, true);
     assert!(
             con_org.contains("También tienes las herramientas de Oruscribe: tareas, chat, metas, avisos y actividad. Úsalas para leer o cambiar datos reales de la organización; si un dato no está, dilo en vez de inventarlo.\n"),
             "{con_org}"
@@ -123,7 +116,7 @@ fn el_prompt_de_pi_nombra_las_cuatro_herramientas() {
     let instrucciones = instructions::discover(tmp.path(), false).expect("instrucciones");
     let programas = vec!["git".to_owned()];
 
-    let prompt = prompt_sistema(cwd, &programas, &instrucciones, false, Toolset::Pi, true);
+    let prompt = prompt_sistema(cwd, &programas, &instrucciones, false, true);
 
     assert!(
             prompt.contains(
@@ -138,14 +131,23 @@ fn el_prompt_de_pi_nombra_las_cuatro_herramientas() {
     );
 }
 
-async fn nombres_de_herramientas(toolset: Toolset) -> Vec<String> {
+/// Las cuatro de Pi y el subagente. Se descarta `skill`: las skills globales
+/// del equipo donde corre la prueba no son parte del contrato de esta lista.
+async fn nombres_de_herramientas() -> Vec<String> {
+    nombres_de_herramientas_con_skills()
+        .await
+        .into_iter()
+        .filter(|nombre| nombre != "skill")
+        .collect()
+}
+
+async fn nombres_de_herramientas_con_skills() -> Vec<String> {
     let tmp = tempfile::tempdir().expect("tmp");
     let cwd = tmp.path().to_str().expect("cwd utf-8");
     let captura = Arc::new(ProveedorCaptura(std::sync::Mutex::new(Vec::new())));
     let proveedor: Arc<dyn Provider> = captura.clone();
     let folders = vec![cwd.to_owned()];
-    let mut datos = turno_sin_org(cwd, &folders, String::new());
-    datos.toolset = toolset;
+    let datos = turno_sin_org(cwd, &folders, String::new());
     let turno = TurnoReal {
         datos: &datos,
         approve: None,
@@ -171,7 +173,7 @@ async fn nombres_de_herramientas(toolset: Toolset) -> Vec<String> {
 
 #[tokio::test]
 async fn pi_arma_solo_las_cuatro_herramientas_locales() {
-    let nombres = nombres_de_herramientas(Toolset::Pi).await;
+    let nombres = nombres_de_herramientas().await;
 
     assert_eq!(
         nombres,
@@ -181,25 +183,6 @@ async fn pi_arma_solo_las_cuatro_herramientas_locales() {
     assert!(
         nombres.iter().all(|nombre| !nombre.starts_with("local_")),
         "ninguna local del CLI: {nombres:?}"
-    );
-}
-
-#[tokio::test]
-async fn full_arma_las_seis_locales_de_siempre() {
-    let nombres = nombres_de_herramientas(Toolset::Full).await;
-
-    assert_eq!(
-        nombres,
-        [
-            "local_list_dir",
-            "local_read_file",
-            "local_search_text",
-            "local_write_file",
-            "local_edit_file",
-            "local_run_command",
-            "task"
-        ],
-        "las seis locales y el subagente"
     );
 }
 
@@ -426,14 +409,7 @@ fn program_se_pasa_a_localtools() {
         clave: "clave-falsa".to_owned(),
         proveedor: None,
         programas: programas.clone(),
-        toolset: Toolset::Full,
         max_steps: 0,
-        no_agents_md: true,
-        no_skills: true,
-        yes: false,
-        allow_exec: false,
-        es_tty: false,
-        memoria: None,
         org_tools: Vec::new(),
         org_note: String::new(),
         window_tokens: 0,
@@ -512,7 +488,7 @@ async fn las_carpetas_de_las_skills_son_solo_lectura() {
         orus_tools::localtools::Set::new(config_local(&turno, diario, Some(&skills)))
             .expect("set local"),
     );
-    let herramientas = locales.tools();
+    let herramientas = locales.tools_pi();
     let buscar = |nombre: &str| {
         herramientas
             .iter()
@@ -521,20 +497,14 @@ async fn las_carpetas_de_las_skills_son_solo_lectura() {
             .clone()
     };
 
-    let leida = buscar("local_read_file")
+    let leida = buscar("read")
         .run(serde_json::json!({"path": referencia.to_string_lossy()}))
         .await
         .expect("el archivo de la skill se lee");
     assert_eq!(leida, "contenido de la skill\n");
 
-    let listado = buscar("local_list_dir")
-        .run(serde_json::json!({"path": dir.join("references").to_string_lossy()}))
-        .await
-        .expect("la carpeta de la skill se lista");
-    assert!(listado.contains("x.md"), "{listado}");
-
     let nueva = dir.join("references").join("otra.md");
-    let error = buscar("local_write_file")
+    let error = buscar("write")
         .run(serde_json::json!({
             "path": nueva.to_string_lossy(),
             "content": "x"
@@ -568,45 +538,6 @@ fn llamada(nombre: &str) -> ToolCall {
 }
 
 #[test]
-fn yes_approves_write_but_not_exec() {
-    let aprobar = aprobador(riesgos_write_exec(), true, false, false);
-    assert!(aprobar(&llamada("escribir")).unwrap());
-    assert!(!aprobar(&llamada("ejecutar")).unwrap());
-}
-
-#[test]
-fn allow_exec_approves_exec() {
-    let aprobar = aprobador(riesgos_write_exec(), false, true, false);
-    assert!(aprobar(&llamada("ejecutar")).unwrap());
-    assert!(!aprobar(&llamada("escribir")).unwrap());
-}
-
-#[test]
-fn no_tty_rejects_ask() {
-    let riesgos = mapa_de_riesgos(&[("escribir", Some(Risk::Write)), ("sin_riesgo", None)]);
-    let aprobar = aprobador(riesgos, false, false, false);
-    assert!(!aprobar(&llamada("escribir")).unwrap());
-    let banderas = aprobador(mapa_de_riesgos(&[("sin_riesgo", None)]), true, true, false);
-    assert!(!banderas(&llamada("sin_riesgo")).unwrap());
-    assert!(interpretar_respuesta(" Sí ") && !interpretar_respuesta("n"));
-    let esperado = "\nEl agente quiere escribir un archivo:\n  e null\n¿Permitir? [s/N] ";
-    let obtenido = texto_prompt_llamada("e", &Value::Null, Some(Risk::Write));
-    assert_eq!(obtenido, esperado);
-    let plan = Value::String("p".to_owned());
-    let obtenido = texto_prompt_llamada(HERRAMIENTA_PROPOSE_PLAN, &plan, Some(Risk::Write));
-    assert_eq!(
-        obtenido,
-        "\nEl agente quiere ejecutar este plan:\np\n¿Permitir? [s/N] "
-    );
-}
-
-#[test]
-fn plan_requires_yes_without_tty() {
-    assert!(!aprobador_plan(false, false)("paso 1").unwrap());
-    assert!(aprobador_plan(true, false)("paso 1").unwrap());
-}
-
-#[test]
 fn external_approve_receives_risk() {
     use std::sync::Mutex;
 
@@ -619,7 +550,7 @@ fn external_approve_receives_risk() {
             .push((llamada.name.clone(), riesgo));
         Ok(false)
     });
-    let aprobar = aprobador_con_externo(Some(externo), riesgos_write_exec(), false, false, false);
+    let aprobar = aprobador_con_externo(Some(externo), riesgos_write_exec());
 
     assert!(
         !aprobar(&llamada("escribir")).expect("la costura contesta"),
@@ -636,7 +567,7 @@ fn external_approve_receives_risk() {
 }
 
 #[test]
-fn external_approve_bypasses_tty_gate() {
+fn external_approve_decide_sin_terminal() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let llamadas = Arc::new(AtomicUsize::new(0));
@@ -645,39 +576,16 @@ fn external_approve_bypasses_tty_gate() {
         contador.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     });
-    let aprobar = aprobador_con_externo(Some(externo), riesgos_write_exec(), false, false, false);
+    let aprobar = aprobador_con_externo(Some(externo), riesgos_write_exec());
 
     assert!(
         aprobar(&llamada("escribir")).expect("la costura contesta"),
-        "la costura decide aunque no haya terminal"
+        "la costura decide la escritura"
     );
     assert_eq!(
         llamadas.load(Ordering::SeqCst),
         1,
-        "es_tty=false no salta la costura"
-    );
-}
-
-#[test]
-fn yes_skips_external_approve() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let llamadas = Arc::new(AtomicUsize::new(0));
-    let contador = Arc::clone(&llamadas);
-    let externo: ApproveRiskFn = Arc::new(move |_: &ToolCall, _: Option<Risk>| {
-        contador.fetch_add(1, Ordering::SeqCst);
-        Ok(false)
-    });
-    let aprobar = aprobador_con_externo(Some(externo), riesgos_write_exec(), true, false, false);
-
-    assert!(
-        aprobar(&llamada("escribir")).expect("--yes aprueba"),
-        "--yes aprueba la escritura"
-    );
-    assert_eq!(
-        llamadas.load(Ordering::SeqCst),
-        0,
-        "la costura no se consulta con --yes"
+        "la costura se consulta una vez"
     );
 }
 
@@ -695,7 +603,7 @@ fn external_plan_approve_uses_propose_plan() {
         ));
         Ok(true)
     });
-    let aprobar = aprobador_plan_con_externo(Some(externo), false, false);
+    let aprobar = aprobador_plan_con_externo(Some(externo));
 
     assert!(
         aprobar("paso 1").expect("la costura contesta"),
@@ -709,17 +617,17 @@ fn external_plan_approve_uses_propose_plan() {
 }
 
 #[test]
-fn without_external_non_tty_still_denies() {
-    let aprobar = aprobador_con_externo(None, riesgos_write_exec(), false, false, false);
+fn sin_costura_externa_se_deniega() {
+    let aprobar = aprobador_con_externo(None, riesgos_write_exec());
     assert!(
-        !aprobar(&llamada("escribir")).expect("sin terminal se rechaza"),
-        "una herramienta AskUser sin costura y sin terminal se rechaza"
+        !aprobar(&llamada("escribir")).expect("sin costura se rechaza"),
+        "una herramienta AskUser sin costura se rechaza"
     );
 
-    let aprobar_plan = aprobador_plan_con_externo(None, false, false);
+    let aprobar_plan = aprobador_plan_con_externo(None);
     assert!(
-        !aprobar_plan("paso 1").expect("sin terminal el plan se rechaza"),
-        "un plan sin costura y sin terminal se rechaza"
+        !aprobar_plan("paso 1").expect("sin costura el plan se rechaza"),
+        "un plan sin costura se rechaza"
     );
 }
 
@@ -838,7 +746,10 @@ fn el_start_sin_sesion_de_oruscribe_lleva_org_note_y_no_org() {
     };
     let evento = inicio(&turno, "123");
     let valor = serde_json::to_value(&evento).expect("start serializa");
-    assert_eq!(valor["org_note"], ORG_NOTE_SIN_SESION);
+    assert_eq!(
+        valor["org_note"],
+        "sin sesión de Oruscribe; uso solo las herramientas locales."
+    );
     assert!(
         valor.get("org").is_none(),
         "sin herramientas de Oruscribe, org no viaja: {valor}"
@@ -947,14 +858,7 @@ fn turno_sin_org(cwd: &str, folders: &[String], org_note: String) -> Turno {
         clave: "clave-falsa".to_owned(),
         proveedor: None,
         programas: Vec::new(),
-        toolset: Toolset::Full,
         max_steps: 0,
-        no_agents_md: true,
-        no_skills: true,
-        yes: false,
-        allow_exec: false,
-        es_tty: false,
-        memoria: None,
         org_tools: Vec::new(),
         org_note,
         window_tokens: 0,
@@ -1014,7 +918,7 @@ async fn org_tools_are_filtered() {
         .expect("la herramienta de la organización llega al proveedor");
     let pos_local = herramientas
         .iter()
-        .position(|nombre| nombre.starts_with("local_"))
+        .position(|nombre| matches!(nombre.as_str(), "read" | "write" | "edit" | "bash"))
         .expect("las herramientas locales llegan al proveedor");
     assert!(
         pos_org < pos_local,
@@ -1036,8 +940,6 @@ async fn cerebro_no_arma_locales_ni_sistema() {
     let proveedor: Arc<dyn Provider> = captura.clone();
     let mut datos = turno_sin_org(cwd, &folders, String::new());
     datos.cerebro = true;
-    datos.no_agents_md = false;
-    datos.no_skills = false;
     let turno = TurnoReal {
         datos: &datos,
         approve: None,
@@ -1467,7 +1369,7 @@ async fn folders_escriben_en_la_segunda_y_leen_la_primera() {
                 role: "assistant".to_owned(),
                 tool_calls: Some(vec![ToolCall {
                     id: "1".to_owned(),
-                    name: "local_write_file".to_owned(),
+                    name: "write".to_owned(),
                     args: serde_json::json!({
                         "path": destino.to_string_lossy(),
                         "content": "escrito en la segunda\n"
@@ -1480,7 +1382,7 @@ async fn folders_escriben_en_la_segunda_y_leen_la_primera() {
                 role: "assistant".to_owned(),
                 tool_calls: Some(vec![ToolCall {
                     id: "2".to_owned(),
-                    name: "local_read_file".to_owned(),
+                    name: "read".to_owned(),
                     args: serde_json::json!({"path": leeme.to_string_lossy()}),
                     ..ToolCall::default()
                 }]),
@@ -1510,14 +1412,7 @@ async fn folders_escriben_en_la_segunda_y_leen_la_primera() {
         clave: "clave-falsa".to_owned(),
         proveedor: None,
         programas: Vec::new(),
-        toolset: Toolset::Full,
         max_steps: 0,
-        no_agents_md: true,
-        no_skills: true,
-        yes: true,
-        allow_exec: false,
-        es_tty: false,
-        memoria: None,
         org_tools: Vec::new(),
         org_note: String::new(),
         window_tokens: 0,
@@ -1527,7 +1422,7 @@ async fn folders_escriben_en_la_segunda_y_leen_la_primera() {
     };
     let turno = TurnoReal {
         datos: &datos,
-        approve: None,
+        approve: Some(Arc::new(|_: &ToolCall, _: Option<Risk>| Ok(true))),
         cancel: None,
     };
     let mut sesion = sessions::new(cwd, "fake");
@@ -1710,7 +1605,6 @@ async fn turno_pi_encadena_write_read_edit_y_bash() {
     let folders = vec![cwd.to_owned()];
     let mut datos = turno_sin_org(cwd, &folders, String::new());
     datos.modo = "autonomous".to_owned();
-    datos.toolset = Toolset::Pi;
     datos.programas = vec!["echo".to_owned()];
     datos.max_steps = 10;
     let turno = TurnoReal {

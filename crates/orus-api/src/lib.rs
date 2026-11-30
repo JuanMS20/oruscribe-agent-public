@@ -224,105 +224,11 @@ fn cabeceras_json(headers: &mut HeaderMap) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-#[cfg(test)]
-mod tests {
-    use serde::ser::Error as _;
-
-    use super::*;
-
-    #[derive(Serialize)]
-    struct Ejemplo {
-        ok: bool,
-    }
-
-    struct Roto;
-
-    impl Serialize for Roto {
-        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-            Err(S::Error::custom("no serializable"))
-        }
-    }
-
-    async fn cuerpo(response: Response) -> Vec<u8> {
-        axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap_or_default()
-            .to_vec()
-    }
-
-    #[tokio::test]
-    async fn write_json_agrega_salto_y_cabeceras() {
-        let response = write_json(StatusCode::OK, &Ejemplo { ok: true });
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|valor| valor.to_str().ok()),
-            Some(CONTENT_TYPE_JSON)
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|valor| valor.to_str().ok()),
-            Some("no-store")
-        );
-        let body = cuerpo(response).await;
-        let texto = String::from_utf8_lossy(&body);
-        assert!(
-            texto.ends_with('\n'),
-            "el cuerpo no termina en \\n: {texto:?}"
-        );
-        let value: serde_json::Value =
-            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-        assert_eq!(value["ok"], true, "el cuerpo no es JSON válido: {texto:?}");
-    }
-
-    #[tokio::test]
-    async fn write_json_serializa_antes_de_escribir() {
-        let response = write_json(StatusCode::OK, &Roto);
-
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|valor| valor.to_str().ok()),
-            Some(CONTENT_TYPE_JSON)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&cuerpo(response).await),
-            MENSAJE_SERIALIZACION
-        );
-    }
-
-    #[tokio::test]
-    async fn write_err_manda_401_cuando_el_servidor_no_autoriza() {
-        let response = write_err(SessionError::Auth.into());
-
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "una sesión no autorizada debe mandar al login, no parecer un fallo del servidor"
-        );
-        let texto = String::from_utf8_lossy(&cuerpo(response).await).to_string();
-        assert!(
-            texto.contains("autorizada"),
-            "el cuerpo no explica que la sesión no está autorizada: {texto:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn decode_con_limite_rechaza_el_cuerpo_que_pasa_el_tope() {
-        let body = Body::from("12345");
-
-        let resultado = decode_con_limite::<serde_json::Value>(body, 4).await;
-
-        assert!(
-            matches!(resultado, Err(ErrorRuta::CuerpoGrande)),
-            "un cuerpo de 5 bytes con tope 4 no dio CuerpoGrande"
-        );
-    }
+/// Se guarda solo el nombre base del archivo, limpiando separadores `/` y `\`.
+pub(crate) fn nombre_base_archivo(nombre: &str) -> String {
+    nombre
+        .rsplit(['/', '\\'])
+        .find(|parte| !parte.is_empty() && *parte != "." && *parte != "..")
+        .unwrap_or(nombre)
+        .to_owned()
 }

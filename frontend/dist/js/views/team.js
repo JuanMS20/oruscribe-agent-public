@@ -118,47 +118,87 @@ export async function openAttachment(url, nombre, mime) {
     img.alt = nombre || "";
     body.appendChild(img);
   } else if (mime === "application/pdf") {
-    // Un iframe no siempre avisa cuando el PDF no carga: la pista queda a la
-    // vista y la descarga sigue disponible.
-    $("#attach-msg").textContent = T("attach.previewHint");
-    const frame = document.createElement("iframe");
-    frame.src = safe;
-    frame.title = nombre || "PDF";
-    body.appendChild(frame);
-  } else if (ATTACH_TEXT.test(mime || "")) {
-    const pre = document.createElement("pre");
-    pre.textContent = T("common.loading");
-    body.appendChild(pre);
-    // Sin plazo, un servidor de adjuntos colgado dejaba «Cargando…» para
-    // siempre; al vencer se muestra el error y la descarga sigue disponible.
-    const control = new AbortController();
-    const plazo = setTimeout(() => control.abort(), API_TIMEOUT_MS);
-    try {
-      let res;
-      try {
-        res = await fetch(safe, { signal: control.signal });
-      } catch {
-        throw new Error(T("load.failed"));
-      }
-      if (!res.ok) throw new Error(String(res.status));
-      const texto = (await res.text()).slice(0, 512 * 1024);
-      pre.textContent = texto;
-    } catch {
-      pre.textContent = "";
+    if (!canInlinePreview(safe, true)) {
+      renderDownloadFallback(body, safe);
       $("#attach-msg").textContent = T("attach.fail");
-    } finally {
-      clearTimeout(plazo);
+    } else {
+      // Un iframe no siempre avisa cuando el PDF no carga: la pista queda a la
+      // vista y la descarga sigue disponible.
+      $("#attach-msg").textContent = T("attach.previewHint");
+      const frame = document.createElement("iframe");
+      frame.src = safe;
+      frame.title = nombre || "PDF";
+      body.appendChild(frame);
+    }
+  } else if (ATTACH_TEXT.test(mime || "")) {
+    if (!canInlinePreview(safe, false)) {
+      renderDownloadFallback(body, safe);
+      $("#attach-msg").textContent = T("attach.fail");
+    } else {
+      const pre = document.createElement("pre");
+      pre.textContent = T("common.loading");
+      body.appendChild(pre);
+      // Sin plazo, un servidor de adjuntos colgado dejaba «Cargando…» para
+      // siempre; al vencer se muestra el error y la descarga sigue disponible.
+      const control = new AbortController();
+      const plazo = setTimeout(() => control.abort(), API_TIMEOUT_MS);
+      try {
+        let res;
+        try {
+          res = await fetch(safe, { signal: control.signal });
+        } catch {
+          throw new Error(T("load.failed"));
+        }
+        if (!res.ok) throw new Error(String(res.status));
+        const texto = (await res.text()).slice(0, 512 * 1024);
+        pre.textContent = texto;
+      } catch {
+        pre.textContent = "";
+        $("#attach-msg").textContent = T("attach.fail");
+      } finally {
+        clearTimeout(plazo);
+      }
     }
   } else {
-    const a = document.createElement("a");
-    a.className = "btn sm";
-    a.href = safe;
-    a.target = "_blank";
-    a.rel = "noreferrer";
-    a.textContent = T("attach.download");
-    body.appendChild(a);
+    renderDownloadFallback(body, safe);
   }
   $("#attach-view").classList.add("on");
+}
+
+function renderDownloadFallback(body, safe) {
+  const a = document.createElement("a");
+  a.className = "btn sm";
+  a.href = safe;
+  a.target = "_blank";
+  a.rel = "noreferrer";
+  a.textContent = T("attach.download");
+  body.appendChild(a);
+}
+
+export function canInlinePreview(urlStr, isFrame) {
+  try {
+    const base = typeof location !== "undefined" ? location.href : "http://127.0.0.1";
+    const parsed = new URL(urlStr, base);
+    if (!isFrame && typeof location !== "undefined" && parsed.origin === location.origin) {
+      return true;
+    }
+    return /^https:\/\/[^/]+\.supabase\.co$/i.test(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
+// Tope visible: el historial completo sigue en memoria (citas incluidas), pero
+// el DOM pinta los últimos MSG_VISIBLES y el resto se trae con un botón. Mil
+// mensajes con seis botones cada uno era el mayor costo de pintado de la app.
+const MSG_VISIBLES = 200;
+const chatMostrados = new Map();
+
+export function mostrarMensajesAnteriores(room) {
+  const total = (S.messages.get(room) || []).length;
+  const actual = chatMostrados.get(room) || MSG_VISIBLES;
+  chatMostrados.set(room, Math.min(total, actual + MSG_VISIBLES));
+  renderMessages();
 }
 
 export function renderMessages() {
@@ -167,14 +207,22 @@ export function renderMessages() {
   // Refreshing a room must not throw a reader back to the bottom of a
   // conversation they were scrolling through.
   const atBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 48;
-  const keep = msgs.scrollTop;
+  // Se conserva la distancia al final: al anteponer mensajes viejos cambia el
+  // scrollTop y mirarlo desde arriba movería la lectura a otro punto.
+  const desdeAbajo = msgs.scrollHeight - msgs.scrollTop;
   const aviso = S.msgsIncompletos.has(S.room)
     ? '<p class="fine" style="text-align:center;padding:8px">' + esc(T("chat.partial")) + "</p>"
     : "";
   if (!list.length) { msgs.innerHTML = aviso + '<p class="fine" style="text-align:center;padding:24px">' + esc(T("chat.empty")) + "</p>"; return; }
+  const tope = Math.min(list.length, chatMostrados.get(S.room) || MSG_VISIBLES);
+  const desde = list.length - tope;
+  const visibles = desde > 0 ? list.slice(desde) : list;
+  // Las citas se resuelven con un Map por id: un find por mensaje era O(n²) en
+  // una sala con el historial completo cargado.
+  const porId = new Map(list.map((m) => [m.id, m]));
   let lastDay = "";
   const authorKey = (m) => m && ((m.author && (m.author.id || m.author.name)) || (m.is_mine ? "me" : ""));
-  const html = list.map((m, i) => {
+  const html = visibles.map((m, i) => {
     const d = new Date(m.created_at);
     const day = d.toDateString();
     let head = "";
@@ -182,7 +230,7 @@ export function renderMessages() {
       lastDay = day;
       head = '<div class="day"><span>' + esc(dayLabel(d)) + "</span></div>";
     }
-    const prev = i > 0 ? list[i - 1] : null;
+    const prev = i > 0 ? visibles[i - 1] : (desde > 0 ? list[desde - 1] : null);
     const prevDate = prev ? new Date(prev.created_at) : null;
     // Un mismo autor seguido se lee como un solo turno: se oculta su avatar y
     // su nombre, no su texto. Las respuestas siempre abren turno nuevo.
@@ -196,7 +244,7 @@ export function renderMessages() {
     // La dirección pasa por safeUrl: si el servidor manda algo que no es una
     // dirección segura, la imagen no se pinta.
     const files = (m.attachments || []).map(attachmentHTML).join(" ");
-    const parent = m.reply_to_id ? list.find((x) => x.id === m.reply_to_id) : null;
+    const parent = m.reply_to_id ? porId.get(m.reply_to_id) : null;
     const quote = parent
       ? '<div class="q"><b>' + esc(parent.author ? parent.author.name : "") + "</b> " + esc((parent.body || "").slice(0, 90)) + "</div>"
       : m.reply_to_id
@@ -210,8 +258,11 @@ export function renderMessages() {
       '<div class="bb"><div class="who"><b>' + label + "</b>" + role + "<small>" + esc(time) + "</small></div>" + acts + quote +
       '<div class="tx">' + md(m.body) + "</div>" + (files ? '<div class="reacts">' + files + "</div>" : "") + (seen ? '<div class="reacts">' + seen + "</div>" : "") + "</div></div>";
   });
-  msgs.innerHTML = aviso + html.join("");
-  msgs.scrollTop = atBottom ? msgs.scrollHeight : keep;
+  const mas = desde > 0
+    ? '<div style="text-align:center;padding:8px"><button class="btn sm" data-msgs-mas="1">' + esc(T("chat.older")) + "</button></div>"
+    : "";
+  msgs.innerHTML = aviso + mas + html.join("");
+  msgs.scrollTop = atBottom ? msgs.scrollHeight : Math.max(0, msgs.scrollHeight - desdeAbajo);
 }
 
 export function dayLabel(d) {
@@ -247,8 +298,27 @@ export function setReplyBar(visible) {
 
 const MSG_PAGES_MAX = 20;
 
-// shortcut: 20 páginas (1000 mensajes), cargar por tramos bajo demanda si una sala pasa de ahí
-export async function cargarMensajes(room) {
+// `completo` (abrir la sala) recorre el historial entero. Un refresco, un
+// evento o el envío de un mensaje piden solo la última página y la fusionan
+// con lo ya cargado: antes cada uno costaba hasta 20 llamadas remotas en serie.
+export async function cargarMensajes(room, completo = false) {
+  const previos = S.messages.get(room) || [];
+  if (!completo) {
+    let data;
+    try {
+      data = await api("/api/messages?room=" + encodeURIComponent(room) + "&offset=0");
+    } catch (err) {
+      // Con algo ya cargado se conserva y se avisa; sin nada, el error sube.
+      if (!previos.length) throw err;
+      return previos;
+    }
+    const page = (data && data.messages) || [];
+    if (!page.length) return previos;
+    const vistos = new Set(page.map((m) => m.id));
+    const fusion = previos.filter((m) => !vistos.has(m.id)).concat(page);
+    if (!previos.length && data && data.has_more) S.msgsIncompletos.add(room);
+    return fusion;
+  }
   const paginas = [];
   S.msgsIncompletos.delete(room);
   let offset = 0;
@@ -290,7 +360,8 @@ export async function openRoom(id, marcarLeido = true) {
   renderRooms();
   $("#room-msgs").innerHTML = '<p class="fine" style="text-align:center;padding:24px">' + esc(T("chat.loading")) + "</p>";
   try {
-    const list = await cargarMensajes(id);
+    chatMostrados.delete(id);
+    const list = await cargarMensajes(id, true);
     S.messages.set(id, list);
     S.msgSig.set(id, msgSignature(list));
     renderMessages();

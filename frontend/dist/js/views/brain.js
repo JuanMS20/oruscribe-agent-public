@@ -1,5 +1,5 @@
 // Vista Cerebro: mapa interactivo SVG de metas, equipos, personas y tareas.
-import { T } from "../i18n.js";
+import { T, getLang } from "../i18n.js";
 import { $, $$, esc, trunc } from "../dom.js";
 import { S, knownPeople, personName } from "../state.js";
 import { skeleton, pctOf, dayText, ownerOf, goalOf, openTaskDetail, openGoal } from "./work.js";
@@ -11,6 +11,7 @@ import { skeleton, pctOf, dayText, ownerOf, goalOf, openTaskDetail, openGoal } f
 // decisiones quedan fijas en el anillo exterior.
 export const BRAIN = { nodes: [], links: [], idx: new Map(), els: new Map(), pos: new Map(),
   off: new Set([]), q: "", zoom: 1, panx: 0, pany: 0, sel: null, drag: null };
+let brainFirma = "";
 const BW = 1000, BH = 700, BCX = BW / 2, BCY = BH / 2;
 const BRAIN_RINGS = { teams: 60, people: 115, goals: 165, tasks: 210, subs: 240, activity: 275, decisions: 315 };
 // Etiquetas que solo aparecen al pasar por encima o al buscarlas. Con quince
@@ -327,6 +328,21 @@ export function renderBrain() {
   loading.innerHTML = "";
   shell.style.display = "";
   BRAIN.drag = null;
+  // El mapa se rehace solo si cambió alguno de sus datos: cada repintado del
+  // resto de la app reconstruía todo el SVG sin motivo.
+  const firma = [
+    getLang(), (S.me && S.me.user_id) || "",
+    (S.teams || []).map((t) => t.id + ":" + (t.name || "") + ":" + (t.workers || []).map((w) => (w.user && w.user.id) || "").join(",")),
+    (S.rooms || []).map((r) => (r.with && r.with.id ? r.with.id + ":" + (r.with.name || "") : "")),
+    (S.goals || []).map((g) => g.id + ":" + (g.title || "") + ":" + pctOf(g)),
+    (S.tasks || []).map((t) => t.id + ":" + (t.title || "") + ":" + t.status + ":" + (t.assigned_to || "") + ":" +
+      (Array.isArray(t.subtasks) ? t.subtasks.map((s) => (s.title || "") + "/" + s.status).join(",") : "")),
+    (S.decisions || []).map((d) => d.id + ":" + (d.title || "") + ":" + (d.decision || "").length),
+    (S.activity || []).map((e) => (e.user_id || e.actor_id || "") + ":" + (e.actor_name || "") + ":" + (e.type || "") + ":" +
+      (e.task_title || e.title || e.current_focus || e.notes || "") + ":" + (e.to_status || "") + ":" + (e.timestamp || "")),
+  ].join("\u0001");
+  if (firma === brainFirma && BRAIN.els.size) return;
+  brainFirma = firma;
   buildBrainData();
   const shape = (n) => {
     if (n.type === "teams") return '<rect class="bn-shape" x="-15" y="-15" width="30" height="30" rx="9"/>';

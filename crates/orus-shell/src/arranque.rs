@@ -7,6 +7,8 @@
 //! sin ella, la API responde 401. No hay puerto fijo ni API abierta a la red.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,6 +80,7 @@ impl Acciones {
                 }
                 #[cfg(not(windows))]
                 {
+                    desinstalar_sistema_linux()?;
                     borrar_datos_de_usuario(remove_data)?;
                 }
                 Ok(())
@@ -166,8 +169,8 @@ impl Acciones {
         }
     }
 
-    /// Windows: el binario publicado ya es el ejecutable. El orden es el de
-    /// siempre: descarga, swap, `--version`, rollback si no arranca, restart.
+    /// Windows: verifica `.new` antes del swap y conserva `.old` con rollback
+    /// también si falla `restart`.
     #[cfg(windows)]
     async fn aplicar_en_windows(
         &self,
@@ -186,26 +189,16 @@ impl Acciones {
         .await
         .map_err(|error| error.to_string())?;
 
-        self.marcar(Fase::Applying);
-        orus_install::swap(nuevo, target).map_err(|error| error.to_string())?;
-
-        // La copia nueva tiene que contestar `--version`; si no contesta, se
-        // vuelve a la anterior antes de relanzar. Un update que deja la app sin
-        // abrir es peor que no actualizar.
-        self.marcar(Fase::Verifying);
-        if !orus_install::update::responde_version(target) {
-            orus_install::rollback(target).map_err(|error| {
-                format!("la versión nueva no arrancó y no se pudo volver a la anterior: {error}")
-            })?;
-            return Err("la versión nueva no arrancó: se restauró la anterior".to_owned());
-        }
-
-        self.marcar(Fase::Restarting);
-        orus_install::update::restart(target).map_err(|error| error.to_string())?;
-
-        // Si la clave del registro desapareció (instalación manual), no se
-        // aborta: el binario ya está aplicado y el .old sigue de rescate.
-        registrar_version_aplicada(&orus_install::windows::RegistroWindows, info);
+        aplicar_y_relanzar_windows_con(
+            nuevo,
+            target,
+            |fase| self.marcar(fase),
+            orus_install::update::responde_version,
+            |origen, destino| orus_install::swap(origen, destino).map_err(|e| e.to_string()),
+            |destino| orus_install::update::restart(destino).map_err(|e| e.to_string()),
+            |destino| orus_install::rollback(destino).map_err(|e| e.to_string()),
+            || registrar_version_aplicada(&orus_install::windows::RegistroWindows, info),
+        )?;
 
         self.salir_en(1200);
         Ok(())
@@ -277,6 +270,48 @@ impl Acciones {
         self.salir_en(1200);
         Ok(())
     }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn aplicar_y_relanzar_windows_con(
+    nuevo: &Path,
+    target: &Path,
+    marcar: impl Fn(Fase),
+    responde: impl Fn(&Path) -> bool,
+    intercambiar: impl Fn(&Path, &Path) -> Result<(), String>,
+    relanzar: impl Fn(&Path) -> Result<(), String>,
+    revertir: impl Fn(&Path) -> Result<(), String>,
+    registrar: impl FnOnce(),
+) -> Result<(), String> {
+    marcar(Fase::Verifying);
+    if !responde(nuevo) {
+        return Err("la versión nueva no arrancó: se conserva la anterior".to_owned());
+    }
+
+    marcar(Fase::Applying);
+    intercambiar(nuevo, target)?;
+
+    marcar(Fase::Verifying);
+    if !responde(target) {
+        revertir(target).map_err(|error| {
+            format!("la versión nueva no arrancó y no se pudo volver a la anterior: {error}")
+        })?;
+        return Err("la versión nueva no arrancó: se restauró la anterior".to_owned());
+    }
+
+    marcar(Fase::Restarting);
+    if let Err(error) = relanzar(target) {
+        revertir(target).map_err(|restauracion| {
+            format!("no se pudo relanzar la versión nueva ({error}) ni restaurar la anterior ({restauracion})")
+        })?;
+        return Err(format!(
+            "no se pudo relanzar la versión nueva: se restauró la anterior ({error})"
+        ));
+    }
+
+    registrar();
+    Ok(())
 }
 
 /// Cliente del manifiesto con el tope de 30 s del contrato.
@@ -486,6 +521,10 @@ fn registrar_version_aplicada(
 #[cfg(not(windows))]
 pub fn desinstalar_sistema_linux() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    // Si el autostart lo activó esta misma copia, se quita aunque no esté
+    // instalada bajo el prefijo: el cierre de una copia portátil no debe dejar
+    // un lanzador huérfano ni borrar el de otra instalación.
+    orus_install::linux::desactivar_autostart_de(&exe).map_err(|error| error.to_string())?;
     if exe.starts_with("/usr/") || exe.starts_with("/opt/") {
         return Err(
             "esta copia la instaló el gestor de paquetes: desinstálala con apt, dnf o pacman en vez de --uninstall".to_owned(),
@@ -516,13 +555,19 @@ fn quitar_instalacion_linux(exe: &Path, prefijo: &Path) -> Result<(), String> {
         return Ok(());
     }
     let rutas = [
-        instalado,
+        instalado.clone(),
+        con_sufijo(&instalado, ".old"),
+        con_sufijo(&instalado, ".new"),
+        con_sufijo(&instalado, ".failed"),
         prefijo.join("share/applications/oruscribe-agente.desktop"),
         prefijo
             .join("share/icons/hicolor/512x512/apps")
             .join("oruscribe-agente.png"),
     ];
     let mut fallos = Vec::new();
+    if let Err(error) = orus_install::linux::desactivar_autostart() {
+        fallos.push(format!("autostart ({error})"));
+    }
     for ruta in rutas {
         if ruta.exists()
             && let Err(error) = std::fs::remove_file(&ruta)
@@ -566,7 +611,16 @@ impl orus_api::Quit for Acciones {
 /// Arranca el servidor en un puerto efímero y devuelve la URL con el token.
 pub struct Servidor {
     pub url: String,
+    #[cfg(windows)]
+    dueno_ventana: Arc<AtomicIsize>,
     _runtime: tokio::runtime::Runtime,
+}
+
+impl Servidor {
+    #[cfg(windows)]
+    pub fn fijar_dueno_ventana(&self, hwnd: isize) {
+        self.dueno_ventana.store(hwnd, Ordering::Relaxed);
+    }
 }
 
 /// El arranque automático real: la entrada `Run` del usuario apunta al exe.
@@ -593,11 +647,36 @@ impl orus_api::Autostart for AutostartWindows {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct AutostartLinux {
+    exe: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl orus_api::Autostart for AutostartLinux {
+    fn activo(&self) -> bool {
+        orus_install::linux::autostart_activo()
+    }
+
+    fn cambiar(&self, encendido: bool) -> Result<(), String> {
+        if encendido {
+            orus_install::linux::activar_autostart(&self.exe)
+        } else {
+            orus_install::linux::desactivar_autostart()
+        }
+        .map_err(|error| error.to_string())
+    }
+}
+
 /// Monta el router real de `orus-server` y lo sirve en `127.0.0.1:0`.
 pub fn iniciar(acciones: Arc<Acciones>) -> Result<Servidor, Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    #[cfg(windows)]
+    let dueno_ventana = Arc::new(AtomicIsize::new(0));
+    #[cfg(windows)]
+    let dueno_selector = Arc::clone(&dueno_ventana);
 
     let url = runtime.block_on(async {
         let api = orus_server::api_con_apertura(
@@ -615,10 +694,23 @@ pub fn iniciar(acciones: Arc<Acciones>) -> Result<Servidor, Box<dyn std::error::
         // El binario publicado abría sin selector y el borde respondía 400:
         // ahora el diálogo nativo llega a la app instalada.
         #[cfg(windows)]
-        let api = api.with_pick_folder(Arc::new(crate::selector_carpeta::SelectorCarpeta));
+        let api = api.with_pick_folder(Arc::new(crate::selector_carpeta::SelectorCarpeta::new(
+            dueno_selector,
+        )));
+        #[cfg(target_os = "linux")]
+        let api = if crate::selector_carpeta_linux::disponible() {
+            api.with_pick_folder(Arc::new(crate::selector_carpeta_linux::SelectorCarpeta))
+        } else {
+            api
+        };
         #[cfg(windows)]
         let api = match std::env::current_exe() {
             Ok(exe) => api.with_autostart(Arc::new(AutostartWindows { exe })),
+            Err(_) => api,
+        };
+        #[cfg(target_os = "linux")]
+        let api = match std::env::current_exe() {
+            Ok(exe) => api.with_autostart(Arc::new(AutostartLinux { exe })),
             Err(_) => api,
         };
         let api = api
@@ -655,6 +747,8 @@ pub fn iniciar(acciones: Arc<Acciones>) -> Result<Servidor, Box<dyn std::error::
 
     Ok(Servidor {
         url,
+        #[cfg(windows)]
+        dueno_ventana,
         _runtime: runtime,
     })
 }
@@ -1116,10 +1210,42 @@ mod tests {
         quitar_instalacion_linux(&portatil, prefijo.path()).expect("no toca la copia portátil");
         assert!(binario.exists(), "se borró una instalación ajena");
 
-        quitar_instalacion_linux(&binario, prefijo.path()).expect("desinstalar");
+        let config = tempfile::tempdir().expect("config temporal");
+        let autostart = config.path().join("autostart/oruscribe-agente.desktop");
+        orus_install::linux::activar_autostart_en(&autostart, &binario).expect("autostart");
+        let respaldo = super::con_sufijo(&binario, ".old");
+        std::fs::write(&respaldo, b"anterior").expect(".old");
+
+        temp_env::with_var("XDG_CONFIG_HOME", Some(config.path().as_os_str()), || {
+            quitar_instalacion_linux(&binario, prefijo.path()).expect("desinstalar");
+        });
         assert!(!binario.exists(), "el binario sigue instalado");
+        assert!(!respaldo.exists(), "el .old sigue en disco");
         assert!(!lanzador.exists(), "el lanzador sigue en el menú");
         assert!(!icono.exists(), "el icono sigue instalado");
+        assert!(!autostart.exists(), "el autostart sigue activo");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    #[serial]
+    fn acciones_nuevas_en_linux_desinstala_y_borra_sesion() {
+        con_datos_de_prueba(|ruta| {
+            guardar_sesion_y_conversacion(ruta);
+            let config = tempfile::tempdir().expect("config temporal");
+            let autostart = config.path().join("autostart/oruscribe-agente.desktop");
+            let exe = std::env::current_exe().expect("exe actual");
+            orus_install::linux::activar_autostart_en(&autostart, &exe).expect("autostart");
+            let acciones = Acciones::nuevas(Arc::new(|| {}));
+
+            temp_env::with_var("XDG_CONFIG_HOME", Some(config.path().as_os_str()), || {
+                let _ = acciones.uninstall(false);
+            });
+            assert!(
+                !autostart.exists() || exe.starts_with("/usr/") || exe.starts_with("/opt/"),
+                "el cierre real de Acciones::nuevas debe ejecutar desinstalar_sistema_linux"
+            );
+        });
     }
 
     /// #113: si no se puede abrir la copia instalada, «Instalar» tiene que
@@ -1227,5 +1353,87 @@ mod tests {
             b"#!/bin/sh\necho 0.6.10\n",
             "Linux conserva la versión anterior para rollback"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_verifica_el_binario_nuevo_antes_del_swap() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::path::PathBuf;
+
+        use sha2::Digest as _;
+
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let target = dir.path().join("Oruscribe.exe");
+        std::fs::write(&target, b"ORIGINAL_EXE").expect("binario original");
+        // Un handle sin FILE_SHARE_DELETE impide reemplazar `target`: si el flujo
+        // intenta `swap` antes de verificar `nuevo --version`, fallará por swap en
+        // lugar de rechazar el binario nuevo conservando el anterior intacto.
+        let _bloqueo = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("abrir target sin compartir");
+
+        let bytes = b"no-es-un-exe".to_vec();
+        let sha = hex::encode(sha2::Sha256::digest(&bytes));
+        let (url, hilo) = servidor_de_un_cuerpo(bytes);
+
+        let mut nombre = target.as_os_str().to_owned();
+        nombre.push(".new");
+        let nuevo = PathBuf::from(nombre);
+
+        let acciones = Acciones::nuevas(Arc::new(|| {}));
+        let info = orus_install::UpdateInfo {
+            configured: true,
+            available: true,
+            current: "0.8.6".to_owned(),
+            latest: "0.8.7".to_owned(),
+            notes: String::new(),
+            url,
+            sha256: sha,
+        };
+
+        let error = acciones
+            .aplicar_en_windows(&target, &info, &nuevo)
+            .await
+            .expect_err("un binario corrupto tiene que rechazarse");
+        hilo.join().expect("hilo del servidor");
+
+        assert!(
+            error.contains("se conserva la anterior"),
+            "debe verificar `.new` antes del swap y conservar la anterior; devolvió: {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hace_rollback_si_falla_el_relanzamiento() {
+        let revirtio = std::cell::Cell::new(false);
+        let registro = std::cell::Cell::new(false);
+        let nuevo = std::path::Path::new("Oruscribe.exe.new");
+        let target = std::path::Path::new("Oruscribe.exe");
+
+        let error = super::aplicar_y_relanzar_windows_con(
+            nuevo,
+            target,
+            |_| {},
+            |_| true,
+            |_, _| Ok(()),
+            |_| Err("CreateProcess falló".to_owned()),
+            |_| {
+                revirtio.set(true);
+                Ok(())
+            },
+            || registro.set(true),
+        )
+        .expect_err("un fallo al relanzar tiene que abortar y revertir");
+
+        assert!(revirtio.get(), "debe ejecutarse rollback si falla restart");
+        assert!(
+            !registro.get(),
+            "no debe registrar la versión nueva si falló el relanzamiento"
+        );
+        assert!(error.contains("se restauró la anterior"), "{error}");
     }
 }

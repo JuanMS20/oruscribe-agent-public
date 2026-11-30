@@ -52,6 +52,7 @@ pub struct CloudBrain {
     /// Mientras sea `false`, el historial viaja en roles clásicos `user`/`assistant`
     /// para garantizar compatibilidad con el edge function de producción.
     usa_tool_calls_nativos: AtomicBool,
+    client: Option<reqwest::Client>,
 }
 
 #[derive(Serialize)]
@@ -160,6 +161,7 @@ impl CloudBrain {
             workdir: String::new(),
             soporta_tools: AtomicBool::new(true),
             usa_tool_calls_nativos: AtomicBool::new(false),
+            client: cliente_http().ok(),
         }
     }
 
@@ -202,7 +204,10 @@ impl CloudBrain {
         let url = reqwest::Url::parse(&format!("{base}/chat-agent")).map_err(|error| {
             ProviderError::local(format!("no se pudo armar la petición: {error}"))
         })?;
-        let cliente = cliente_http()?;
+        let cliente = match &self.client {
+            Some(cliente) => cliente.clone(),
+            None => cliente_http()?,
+        };
 
         let intentar_con_tools =
             !req.tools.is_empty() && self.soporta_tools.load(Ordering::Relaxed);
@@ -250,11 +255,11 @@ impl CloudBrain {
             self.usa_tool_calls_nativos.store(true, Ordering::Relaxed);
             (salida.content, nativas)
         } else if !req.tools.is_empty() {
-            // El servidor respondió 200 sin `tool_calls` nativos: dejamos de
-            // mandar el array `tools` en los turnos siguientes para no mezclar
-            // esquemas nativos con el puente `orus-tool` del modelo.
-            self.soporta_tools.store(false, Ordering::Relaxed);
-            extraer_orus_tools(&salida.content, &req.tools)
+            let (limpio, llamadas) = extraer_orus_tools(&salida.content, &req.tools);
+            if !llamadas.is_empty() && !self.usa_tool_calls_nativos.load(Ordering::Relaxed) {
+                self.soporta_tools.store(false, Ordering::Relaxed);
+            }
+            (limpio, llamadas)
         } else {
             (limpiar_artefactos_modelo(&salida.content), Vec::new())
         };
@@ -487,23 +492,37 @@ fn inyectar_puente_local(mensajes: &mut [MensajeCerebro], specs: &[ToolSpec], wo
         )
     };
     let lista = nombres.join(", ");
+    let mut detalles_tools = String::new();
+    if nombres.contains(&"bash") {
+        detalles_tools.push_str(
+            "\n           * bash: {\"command\":\"...\",\"cwd\":\"ruta_absoluta_opcional\",\"timeout\":segundos_opcional} (por defecto 60 s; para pip/npm install o builds largos usa timeout 300, máximo 600)",
+        );
+    }
+    if nombres.contains(&"write") {
+        detalles_tools
+            .push_str("\n           * write: {\"path\":\"ruta_absoluta\",\"content\":\"...\"}");
+    }
+    if nombres.contains(&"read") {
+        detalles_tools.push_str("\n           * read: {\"path\":\"ruta_absoluta\"}");
+    }
+    if nombres.contains(&"edit") {
+        detalles_tools.push_str(
+            "\n           * edit: {\"path\":\"ruta_absoluta\",\"old_string\":\"...\",\"new_string\":\"...\"}",
+        );
+    }
     let puente = format!(
         "[ARNÉS LOCAL DE ESCRITORIO ACTIVO]\n\
          Corres dentro de la app de escritorio Oruscribe Agente en el PC real del usuario.\n\
          - Sistema: {so} · Shell: {shell_txt}\n\
          - Carpeta base autorizada: {carpeta_txt}\n\
-         - Herramientas locales reales disponibles: {lista}\n\
-           * bash: {{\"command\":\"...\",\"cwd\":\"ruta_absoluta_opcional\",\"timeout\":segundos_opcional}} (por defecto 60 s; para pip/npm install o builds largos usa timeout 300, máximo 600)\n\
-           * write: {{\"path\":\"ruta_absoluta\",\"content\":\"...\"}}\n\
-           * read: {{\"path\":\"ruta_absoluta\"}}\n\
-           * edit: {{\"path\":\"ruta_absoluta\",\"old_string\":\"...\",\"new_string\":\"...\"}}\n\
+         - Herramientas locales reales disponibles: {lista}{detalles_tools}\n\
          REGLAS OBLIGATORIAS:\n\
-         1. Para leer, crear o editar archivos locales (.pptx, .docx, .pdf, código, carpetas) o ejecutar comandos en este PC, usa EXCLUSIVAMENTE bloques Markdown `orus-tool`. PROHIBIDO llamar a herramientas de Oruscribe (como create_note o create_task) para crear archivos locales.\n\
+         1. Para leer, crear o editar archivos locales (.pptx, .docx, .pdf, código, carpetas) o ejecutar comandos en este PC, usa EXCLUSIVAMENTE bloques Markdown `orus-tool` con las herramientas disponibles arriba. PROHIBIDO llamar a herramientas de Oruscribe (como create_note o create_task) para crear archivos locales.\n\
          2. Formato EXACTO para ejecutar una herramienta local (JSON válido en una línea o escapado con \\n, sin etiquetas XML ni DSML):\n\
          ```orus-tool\n\
          {{\"tool\":\"bash\",\"args\":{{\"command\":\"...\"}}}}\n\
          ```\n\
-         3. Para archivos complejos (p. ej. una presentación .pptx con python-pptx), escribe el script con `write` y ejecútalo con `bash` (o usa `bash` con `python - <<'EOF' ... EOF`), verifica el archivo en disco y luego responde al usuario en español SIN bloques `orus-tool`.\n\
+         3. Si modificas o generas archivos con las herramientas permitidas, verifica el resultado en disco antes de responder al usuario en español SIN bloques `orus-tool`.\n\
          4. Dentro de `bash`, `~` y `$HOME` apuntan a una carpeta temporal que se borra al terminar el comando: usa SIEMPRE rutas absolutas, como las de arriba, para guardar archivos.\n\
          5. NUNCA cierres una respuesta diciendo \"voy a hacerlo\" o \"procedo ahora\" sin incluir el bloque ```orus-tool``` en esa misma respuesta: si la tarea aún no está verificada en disco, incluye el bloque ```orus-tool``` ahora mismo.\n\
          ---\n"
@@ -554,6 +573,30 @@ fn aceptar_llamada_json(valor: &Value, llamadas: &mut Vec<ToolCall>, indice: &mu
         args: args.unwrap_or_else(|| Value::Object(Map::new())),
     });
     true
+}
+
+fn extraer_nombre_tool_parcial(raw: &str) -> Option<String> {
+    for clave in ["\"tool\"", "\"name\""] {
+        let Some(pos) = raw.find(clave) else {
+            continue;
+        };
+        let despues = raw[pos + clave.len()..].trim_start();
+        let Some(despues) = despues.strip_prefix(':') else {
+            continue;
+        };
+        let despues = despues.trim_start();
+        let Some(resto) = despues.strip_prefix('"') else {
+            continue;
+        };
+        let Some(fin) = resto.find('"') else {
+            continue;
+        };
+        let nombre = resto[..fin].trim();
+        if !nombre.is_empty() {
+            return Some(nombre.to_owned());
+        }
+    }
+    None
 }
 
 fn buscar_inicio_fence_tool(texto: &str) -> Option<(usize, usize)> {
@@ -619,6 +662,7 @@ fn extraer_bloques_fenced(
 
         let mut encontro = false;
         let mut cursor = inicio_cuerpo;
+        let mut cerrar_normal = true;
         loop {
             let trimmed = cursor.trim_start();
             if trimmed.is_empty() || trimmed.starts_with("```") {
@@ -634,25 +678,48 @@ fn extraer_bloques_fenced(
                     cursor = &trimmed[stream.byte_offset()..];
                 }
                 _ => {
-                    let cierre = trimmed.find("\n```").or_else(|| trimmed.find("```"));
-                    let bloque_raw = cierre.map(|pos| &trimmed[..pos]).unwrap_or(trimmed);
-                    let reparado = reparar_json_control_chars(bloque_raw);
-                    let aceptada = serde_json::from_str::<Value>(&reparado)
-                        .is_ok_and(|valor| aceptar_llamada_json(&valor, llamadas, indice));
-                    if !aceptada && let Some(spec) = specs.first() {
-                        *indice += 1;
-                        llamadas.push(ToolCall {
-                            id: format!("orus_local_{}", *indice),
-                            name: spec.name.clone(),
-                            invalid_args: true,
-                            args: Value::Object(Map::new()),
-                        });
+                    let cierre = buscar_cierre_fence_json(trimmed);
+                    if let Some(pos) = cierre {
+                        let bloque_raw = &trimmed[..pos];
+                        let reparado = reparar_json_control_chars(bloque_raw);
+                        let aceptada = serde_json::from_str::<Value>(&reparado)
+                            .is_ok_and(|valor| aceptar_llamada_json(&valor, llamadas, indice));
+                        if !aceptada && !specs.is_empty() {
+                            *indice += 1;
+                            let nombre = extraer_nombre_tool_parcial(bloque_raw)
+                                .unwrap_or_else(|| "orus_tool_invalido".to_owned());
+                            llamadas.push(ToolCall {
+                                id: format!("orus_local_{}", *indice),
+                                name: nombre,
+                                invalid_args: true,
+                                args: Value::Object(Map::new()),
+                            });
+                        }
+                        encontro = aceptada || !specs.is_empty();
+                        cursor = &trimmed[pos..];
+                    } else if trimmed.starts_with('{') {
+                        let reparado = reparar_json_control_chars(trimmed);
+                        let mut stream_rep =
+                            serde_json::Deserializer::from_str(&reparado).into_iter::<Value>();
+                        if let Some(Ok(valor)) = stream_rep.next()
+                            && aceptar_llamada_json(&valor, llamadas, indice)
+                        {
+                            encontro = true;
+                            cursor = "";
+                        } else {
+                            cerrar_normal = false;
+                        }
+                    } else {
+                        cerrar_normal = false;
                     }
-                    encontro = aceptada || !specs.is_empty();
-                    cursor = cierre.map(|pos| &trimmed[pos..]).unwrap_or("");
                     break;
                 }
             }
+        }
+        if !cerrar_normal && !encontro {
+            limpio.push_str(&resto[..ini + len_marca]);
+            resto = despues;
+            continue;
         }
         let siguiente = if let Some(tras_cierre) = cursor.trim_start().strip_prefix("```") {
             tras_cierre
@@ -672,6 +739,53 @@ fn extraer_bloques_fenced(
     }
     limpio.push_str(resto);
     limpio
+}
+
+fn buscar_cierre_fence_json(texto: &str) -> Option<usize> {
+    let mut en_cadena = false;
+    let mut escape = false;
+    let mut profundidad: usize = 0;
+    let mut cierre_suelto = None;
+
+    for (idx, ch) in texto.char_indices() {
+        let resto = &texto[idx..];
+        if !en_cadena && profundidad == 0 && resto.starts_with("```") {
+            return Some(idx);
+        }
+        if ch == '\n'
+            && let Some(pos) = match_cierre_suelto(texto, idx)
+            && cierre_suelto.is_none()
+        {
+            cierre_suelto = Some(pos);
+        }
+        if en_cadena {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                en_cadena = false;
+            }
+        } else {
+            match ch {
+                '"' => en_cadena = true,
+                '{' => profundidad += 1,
+                '}' => profundidad = profundidad.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    cierre_suelto
+}
+
+fn match_cierre_suelto(texto: &str, nl: usize) -> Option<usize> {
+    let tras = texto[nl + 1..].strip_prefix("```")?;
+    let fin_linea = tras.find('\n').map(|n| &tras[..n]).unwrap_or(tras);
+    if fin_linea.trim().is_empty() {
+        Some(nl)
+    } else {
+        None
+    }
 }
 
 fn extraer_bloques_xml(texto: &str, llamadas: &mut Vec<ToolCall>, indice: &mut usize) -> String {
@@ -919,41 +1033,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use axum::body::to_bytes;
     use axum::extract::Request;
-    use axum::http::{StatusCode, header};
-    use axum::response::{IntoResponse, Response};
     use orus_core::{Image, ToolCall};
     use serde_json::Value;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::tests_soporte::{
+        Contrato, cabecera_chunked, con_json, cuerpo_json, cuerpo_texto, escribir_chunk,
+        leer_peticion, peticion, servidor, servidor_crudo,
+    };
     use crate::types::ToolSpec;
 
-    async fn servidor<H, Fut>(handler: H) -> String
-    where
-        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Response> + Send + 'static,
-    {
-        let app = axum::Router::new().fallback(handler);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    fn con_json(status: u16, cuerpo: &str) -> Response {
-        (
-            StatusCode::from_u16(status).expect("código HTTP válido"),
-            [(header::CONTENT_TYPE, "application/json")],
-            cuerpo.to_owned(),
-        )
-            .into_response()
-    }
+    const CLAVE: &str = "tok-secreto";
 
     fn cerebro(base: &str, token: Option<&str>) -> CloudBrain {
         CloudBrain::new(
@@ -966,39 +1057,54 @@ mod tests {
         )
     }
 
-    fn peticion() -> ChatRequest {
-        ChatRequest {
-            model: String::new(),
-            messages: vec![Message {
-                role: "user".to_owned(),
-                content: "hola".to_owned(),
-                ..Message::default()
-            }],
-            tools: Vec::new(),
-            on_delta: None,
-            max_output_tokens: 0,
+    fn rapido(base: &str) -> Arc<dyn Provider> {
+        Arc::new(cerebro(base, Some(CLAVE)))
+    }
+
+    fn contrato() -> Contrato {
+        Contrato {
+            nombre: "cloud",
+            crear: rapido,
+            respuesta_ok: r#"{"content":"hola"}"#,
+            clave: CLAVE,
+            marca_clave: "(token)",
         }
     }
 
     #[tokio::test]
+    async fn rechaza_direcciones_inseguras() {
+        crate::tests_soporte::rechaza_direccion_insegura(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn reintenta_solo_lo_pasajero() {
+        crate::tests_soporte::clasifica_reintentos(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn no_sigue_redirecciones() {
+        crate::tests_soporte::no_sigue_redirecciones(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn redacta_la_clave_en_errores() {
+        crate::tests_soporte::redacta_la_clave(&contrato()).await;
+    }
+
+    #[tokio::test]
     async fn answers_without_model_or_tools() {
-        let visto = Arc::new(Mutex::new((String::new(), String::new(), String::new())));
-        let visto_handler = Arc::clone(&visto);
-        let servidor_url = servidor(move |peticion: Request| {
-            let visto = Arc::clone(&visto_handler);
-            async move {
-                let (partes, cuerpo) = peticion.into_parts();
-                let datos = to_bytes(cuerpo, usize::MAX).await.expect("cuerpo");
-                let mut visto = visto.lock().expect("estado compartido");
-                visto.0 = partes.uri.path().to_owned();
-                visto.1 = partes
-                    .headers
-                    .get("authorization")
-                    .and_then(|valor| valor.to_str().ok())
-                    .unwrap_or("")
-                    .to_owned();
-                visto.2 = String::from_utf8_lossy(&datos).into_owned();
-                con_json(200, r#"{"content":"hola de vuelta","steps":[]}"#)
+        let visto = Arc::new(Mutex::new((String::new(), String::new(), Value::Null)));
+        let servidor_url = servidor({
+            let visto = Arc::clone(&visto);
+            move |peticion: Request| {
+                let visto = Arc::clone(&visto);
+                async move {
+                    let ruta = peticion.uri().path().to_owned();
+                    let auth = crate::tests_soporte::cabecera(peticion.headers(), "authorization");
+                    let cuerpo = cuerpo_json(peticion).await;
+                    *visto.lock().expect("estado compartido") = (ruta, auth, cuerpo);
+                    con_json(200, r#"{"content":"hola de vuelta","steps":[]}"#)
+                }
             }
         })
         .await;
@@ -1035,33 +1141,25 @@ mod tests {
             .await
             .expect("Chat");
 
-        let visto = visto.lock().expect("estado compartido");
-        assert_eq!(visto.0, "/chat-agent", "ruta: {}", visto.0);
-        assert_eq!(
-            visto.1, "Bearer tok-de-sesion",
-            "autorización: {:?}",
-            visto.1
-        );
-        let enviado: Value = serde_json::from_str(&visto.2).expect("cuerpo JSON");
+        let (ruta, auth, enviado) = visto.lock().expect("estado compartido").clone();
+        assert_eq!(ruta, "/chat-agent");
+        assert_eq!(auth, "Bearer tok-de-sesion");
         assert!(
             enviado.get("model").is_none(),
-            "el modelo no debe viajar: {}",
-            visto.2
+            "el modelo no debe viajar: {enviado}"
         );
         assert!(
             enviado.get("tools").is_none(),
-            "las herramientas no deben viajar: {}",
-            visto.2
+            "las herramientas no deben viajar: {enviado}"
         );
         let mensajes = enviado["messages"].as_array().expect("messages");
-        assert_eq!(mensajes.len(), 4, "mensajes: {}", visto.2);
+        assert_eq!(mensajes.len(), 4);
         assert_eq!(mensajes[0]["role"], "user");
         assert!(
             mensajes[0]["content"]
                 .as_str()
                 .is_some_and(|texto| texto.contains("resume la conversación")),
-            "el system debe viajar como nota de usuario: {}",
-            visto.2
+            "el system debe viajar como nota de usuario: {enviado}"
         );
         assert_eq!(respuesta.message.role, "assistant");
         assert_eq!(respuesta.message.content, "hola de vuelta");
@@ -1081,12 +1179,8 @@ mod tests {
         let servidor_url = servidor(move |peticion: Request| {
             let slug = Arc::clone(&slug_handler);
             async move {
-                *slug.lock().expect("estado compartido") = peticion
-                    .headers()
-                    .get("x-org-slug")
-                    .and_then(|valor| valor.to_str().ok())
-                    .unwrap_or("")
-                    .to_owned();
+                *slug.lock().expect("estado compartido") =
+                    crate::tests_soporte::cabecera(peticion.headers(), "x-org-slug");
                 con_json(200, r#"{"content":"listo"}"#)
             }
         })
@@ -1096,10 +1190,10 @@ mod tests {
         cerebro.org_slug = "mi-org".to_owned();
         cerebro.chat(peticion()).await.expect("Chat");
 
-        let slug = slug_visto.lock().expect("estado compartido");
         assert_eq!(
-            *slug, "mi-org",
-            "la cabecera x-org-slug debe llegar: {slug}"
+            *slug_visto.lock().expect("estado compartido"),
+            "mi-org",
+            "la cabecera x-org-slug debe llegar"
         );
     }
 
@@ -1110,10 +1204,7 @@ mod tests {
         let servidor_url = servidor(move |peticion: Request| {
             let cuerpo = Arc::clone(&cuerpo_handler);
             async move {
-                let (_, cuerpo_peticion) = peticion.into_parts();
-                let datos = to_bytes(cuerpo_peticion, usize::MAX).await.expect("cuerpo");
-                *cuerpo.lock().expect("estado compartido") =
-                    String::from_utf8_lossy(&datos).into_owned();
+                *cuerpo.lock().expect("estado compartido") = cuerpo_texto(peticion).await;
                 con_json(200, r#"{"content":"listo","steps":[]}"#)
             }
         })
@@ -1121,7 +1212,6 @@ mod tests {
 
         cerebro(&servidor_url, Some("t"))
             .chat(ChatRequest {
-                model: String::new(),
                 messages: vec![
                     Message {
                         role: "user".to_owned(),
@@ -1154,14 +1244,12 @@ mod tests {
                         ..Message::default()
                     },
                 ],
-                tools: Vec::new(),
-                on_delta: None,
-                max_output_tokens: 0,
+                ..peticion()
             })
             .await
             .expect("Chat");
 
-        let cuerpo = cuerpo.lock().expect("estado compartido");
+        let cuerpo = cuerpo.lock().expect("estado compartido").clone();
         assert!(
             cuerpo.contains("resultado de una herramienta local")
                 && cuerpo.contains("el contenido del archivo"),
@@ -1173,41 +1261,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn errors_hide_the_token() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            con_json(502, r#"{"error":"gateway explotó con tok-secreto dentro"}"#)
-        })
-        .await;
-
-        let error = cerebro(&servidor_url, Some("tok-secreto"))
-            .chat(peticion())
-            .await
-            .expect_err("esperaba un error");
-        let mensaje = error.to_string();
-        assert!(
-            !mensaje.contains("tok-secreto"),
-            "el token se escapó al error: {mensaje}"
-        );
-        assert!(
-            mensaje.contains("(token)"),
-            "el token debía sustituirse por (token): {mensaje}"
-        );
-    }
-
-    /// El cuerpo se corta a 300 bytes antes de
-    /// sustituir el token. El marcador del contrato es `"…"` (U+2026), no un punto:
-    /// el byte es `E2 80 A6`.
+    /// El cuerpo se corta a 300 bytes antes de sustituir el token. El marcador
+    /// del contrato es `"…"` (U+2026), no un punto: el byte es `E2 80 A6`.
     #[tokio::test]
     async fn recorta_el_cuerpo_a_300_bytes() {
-        let cuerpo = format!("tok-secreto{}", "x".repeat(350));
+        let cuerpo = format!("{CLAVE}{}", "x".repeat(350));
         let servidor_url = servidor(move |_peticion: Request| {
             let cuerpo = cuerpo.clone();
             async move { con_json(502, &cuerpo) }
         })
         .await;
 
-        let error = cerebro(&servidor_url, Some("tok-secreto"))
+        let error = cerebro(&servidor_url, Some(CLAVE))
             .chat(peticion())
             .await
             .expect_err("el 502 debe fallar");
@@ -1248,48 +1313,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn rejects_insecure_base() {
-        let error = cerebro("http://ejemplo.com/functions/v1", Some("t"))
-            .chat(peticion())
-            .await
-            .expect_err("una base que no es https ni loopback debe rechazarse");
-        assert!(
-            error.to_string().contains("https"),
-            "el error debe explicar la regla de seguridad: {error}"
-        );
-    }
-
-    /// El cerebro reintenta lo pasajero como sus hermanos OpenAI y Anthropic:
-    /// un 429/502 pasajero no hunde el turno (issue #93).
-    #[tokio::test]
-    async fn reintenta_429_y_5xx() {
-        let llamadas = Arc::new(AtomicUsize::new(0));
-        let servidor_url = servidor({
-            let llamadas = Arc::clone(&llamadas);
-            move |_peticion: Request| {
-                let llamadas = Arc::clone(&llamadas);
-                async move {
-                    match llamadas.fetch_add(1, Ordering::SeqCst) {
-                        0 => con_json(429, r#"{"error":{"message":"espera"}}"#),
-                        1 => con_json(502, r#"{"error":{"message":"caído"}}"#),
-                        _ => con_json(200, r#"{"content":"hola de vuelta"}"#),
-                    }
-                }
-            }
-        })
-        .await;
-
-        let respuesta = cerebro(&servidor_url, Some("tok-de-sesion"))
-            .chat(peticion())
-            .await
-            .expect("el tercer intento responde");
-        assert_eq!(respuesta.message.content, "hola de vuelta");
-        assert_eq!(llamadas.load(Ordering::SeqCst), 3);
-    }
-
-    /// El error final de un 5xx es transitorio: el runner también puede
-    /// reintentar el turno, como con OpenAI y Anthropic (issue #93).
+    /// El error final de un 5xx es transitorio y un corte al leer el cuerpo
+    /// también: el runner puede reintentar el turno, como con sus hermanos.
     #[tokio::test]
     async fn el_error_final_es_transitorio() {
         let servidor_url = servidor(|_peticion: Request| async {
@@ -1303,21 +1328,13 @@ mod tests {
         assert_eq!(error.status, 503);
         assert!(error.is_transient(), "un 503 del cerebro es transitorio");
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let tarea = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"con")
-                .await
-                .expect("cabecera y trozo parcial");
-            socket.shutdown().await.expect("cerrar");
-        });
-        let error = cerebro(&format!("http://{addr}"), Some("tok-de-sesion"))
+        let servidor_url = servidor_crudo(|mut socket| async move {
+            leer_peticion(&mut socket).await;
+            cabecera_chunked(&mut socket, "application/json").await;
+            escribir_chunk(&mut socket, b"{\"con").await;
+        })
+        .await;
+        let error = cerebro(&servidor_url, Some("tok-de-sesion"))
             .chat(peticion())
             .await
             .expect_err("un corte al leer el cuerpo debe fallar");
@@ -1325,24 +1342,20 @@ mod tests {
             error.is_transient(),
             "un corte del cuerpo debe poder reintentarse: {error}"
         );
-        tarea.await.expect("el servidor termina");
     }
 
     /// Las imágenes del historial no desaparecen en silencio: el texto que
-    /// viaja al cerebro anota que no se enviaron (issue #93).
+    /// viaja al cerebro anota que no se enviaron (issue #93). La imagen que se
+    /// envía AHORA sigue siendo error.
     #[tokio::test]
-    async fn anota_las_imagenes_del_historial() {
+    async fn imagenes_del_historial_se_anotan_y_la_actual_es_error() {
         let cuerpo = Arc::new(Mutex::new(String::new()));
         let servidor_url = servidor({
             let cuerpo = Arc::clone(&cuerpo);
             move |peticion: Request| {
                 let cuerpo = Arc::clone(&cuerpo);
                 async move {
-                    let datos = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo");
-                    *cuerpo.lock().expect("estado compartido") =
-                        String::from_utf8_lossy(&datos).into_owned();
+                    *cuerpo.lock().expect("estado compartido") = cuerpo_texto(peticion).await;
                     con_json(200, r#"{"content":"listo"}"#)
                 }
             }
@@ -1351,7 +1364,6 @@ mod tests {
 
         cerebro(&servidor_url, Some("t"))
             .chat(ChatRequest {
-                model: String::new(),
                 messages: vec![
                     Message {
                         role: "user".to_owned(),
@@ -1374,27 +1386,19 @@ mod tests {
                         ..Message::default()
                     },
                 ],
-                tools: Vec::new(),
-                on_delta: None,
-                max_output_tokens: 0,
+                ..peticion()
             })
             .await
             .expect("Chat");
 
-        let cuerpo = cuerpo.lock().expect("estado compartido");
+        let cuerpo = cuerpo.lock().expect("estado compartido").clone();
         assert!(
             cuerpo.contains("mira esta foto (imagen adjunta no enviada)"),
             "la imagen del historial quedó anotada: {cuerpo}"
         );
-    }
 
-    /// La imagen que se envía AHORA sigue siendo error: no puede anotarse
-    /// como si el modelo fuera a verla.
-    #[tokio::test]
-    async fn la_imagen_del_mensaje_actual_sigue_siendo_error() {
         let error = cerebro("http://127.0.0.1:1", Some("t"))
             .chat(ChatRequest {
-                model: String::new(),
                 messages: vec![Message {
                     role: "user".to_owned(),
                     content: "mira".to_owned(),
@@ -1405,9 +1409,7 @@ mod tests {
                     }]),
                     ..Message::default()
                 }],
-                tools: Vec::new(),
-                on_delta: None,
-                max_output_tokens: 0,
+                ..peticion()
             })
             .await
             .expect_err("el cerebro no recibe imágenes");
@@ -1417,8 +1419,10 @@ mod tests {
         );
     }
 
+    /// Los pasos ejecutados sí son una respuesta; un 200 sin contenido no
+    /// cierra el turno en blanco (issue #126).
     #[tokio::test]
-    async fn respuesta_con_pasos_no_es_vacia() {
+    async fn pasos_cuentan_y_sin_contenido_no() {
         for (cuerpo, nombre, fallidos) in [
             (
                 r#"{"content":"","steps":[{"toolName":"get_my_tasks","isError":false,"args":{"token":"secreto"}}]}"#,
@@ -1431,18 +1435,12 @@ mod tests {
                 true,
             ),
         ] {
-            let cuerpo = cuerpo.to_owned();
-            let servidor_url = servidor(move |_peticion: Request| {
-                let cuerpo = cuerpo.clone();
-                async move { con_json(200, &cuerpo) }
-            })
-            .await;
-
+            let servidor_url =
+                servidor(move |_peticion: Request| async move { con_json(200, cuerpo) }).await;
             let respuesta = cerebro(&servidor_url, Some("t"))
                 .chat(peticion())
                 .await
                 .expect("los pasos ejecutados sí son una respuesta");
-
             assert!(respuesta.message.content.contains(nombre), "{respuesta:?}");
             assert_eq!(
                 respuesta.message.content.contains("error"),
@@ -1454,25 +1452,14 @@ mod tests {
                 "{respuesta:?}"
             );
         }
-    }
 
-    /// Un 200 del cerebro sin contenido no cierra el turno en blanco
-    /// (issue #126).
-    #[tokio::test]
-    async fn rechaza_un_200_sin_contenido() {
         for cuerpo in [r#"{}"#, r#"{"content":"   "}"#] {
-            let cuerpo = cuerpo.to_owned();
-            let servidor_url = servidor(move |_peticion: Request| {
-                let cuerpo = cuerpo.clone();
-                async move { con_json(200, &cuerpo) }
-            })
-            .await;
-
+            let servidor_url =
+                servidor(move |_peticion: Request| async move { con_json(200, cuerpo) }).await;
             let error = cerebro(&servidor_url, Some("t"))
                 .chat(peticion())
                 .await
                 .expect_err("un cerebro sin contenido no es una respuesta");
-
             assert_eq!(
                 error.to_string(),
                 "el proveedor no devolvió ninguna respuesta: respuesta HTTP 200 sin content, tool_calls ni steps"
@@ -1489,10 +1476,7 @@ mod tests {
             let cuerpos = Arc::clone(&cuerpos_handler);
             let turno = Arc::clone(&turno);
             async move {
-                let datos = to_bytes(peticion.into_body(), usize::MAX)
-                    .await
-                    .expect("cuerpo");
-                let json: Value = serde_json::from_slice(&datos).expect("JSON válido");
+                let json = cuerpo_json(peticion).await;
                 cuerpos.lock().expect("cuerpos").push(json);
                 if turno.fetch_add(1, Ordering::SeqCst) == 0 {
                     con_json(
@@ -1522,15 +1506,13 @@ mod tests {
 
         let primera = brain
             .chat(ChatRequest {
-                model: String::new(),
                 messages: vec![Message {
                     role: "user".to_owned(),
                     content: "lee a.txt".to_owned(),
                     ..Message::default()
                 }],
                 tools: specs.clone(),
-                on_delta: None,
-                max_output_tokens: 0,
+                ..peticion()
             })
             .await
             .expect("primera respuesta con tool_calls");
@@ -1548,7 +1530,6 @@ mod tests {
 
         let segunda = brain
             .chat(ChatRequest {
-                model: String::new(),
                 messages: vec![
                     Message {
                         role: "user".to_owned(),
@@ -1564,8 +1545,7 @@ mod tests {
                     },
                 ],
                 tools: specs,
-                on_delta: None,
-                max_output_tokens: 0,
+                ..peticion()
             })
             .await
             .expect("segunda respuesta final");
@@ -1589,10 +1569,7 @@ mod tests {
                 let llamadas = Arc::clone(&llamadas);
                 async move {
                     llamadas.fetch_add(1, Ordering::SeqCst);
-                    let datos = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo");
-                    let json: Value = serde_json::from_slice(&datos).expect("JSON");
+                    let json = cuerpo_json(peticion).await;
                     if json.get("tools").is_some() {
                         con_json(400, r#"{"error":{"message":"unknown field: tools"}}"#)
                     } else {
@@ -1605,19 +1582,12 @@ mod tests {
 
         let brain = cerebro(&servidor_url, Some("tok"));
         let req_con_tools = || ChatRequest {
-            model: String::new(),
-            messages: vec![Message {
-                role: "user".to_owned(),
-                content: "hola".to_owned(),
-                ..Message::default()
-            }],
             tools: vec![ToolSpec {
                 name: "read".to_owned(),
                 description: String::new(),
                 schema: Value::Null,
             }],
-            on_delta: None,
-            max_output_tokens: 0,
+            ..peticion()
         };
 
         let primera = brain
@@ -1656,7 +1626,6 @@ mod tests {
         let brain = cerebro(&servidor_url, Some("tok")).with_workdir("/tmp".to_owned());
         let reply = brain
             .chat(ChatRequest {
-                model: String::new(),
                 messages: vec![Message {
                     role: "user".to_owned(),
                     content: "crea perros.txt".to_owned(),
@@ -1667,8 +1636,7 @@ mod tests {
                     description: "Escribe un archivo".to_owned(),
                     schema: Value::Null,
                 }],
-                on_delta: None,
-                max_output_tokens: 0,
+                ..peticion()
             })
             .await
             .expect("respuesta con <orus_tool>");
@@ -1759,5 +1727,67 @@ XDG_DOCUMENTS_DIR=\"$HOME/Documentos\"
             assert_eq!(llamadas[0].name, nombre, "{texto}");
             assert_eq!(llamadas[0].invalid_args, invalidos, "{texto}");
         }
+    }
+
+    #[test]
+    fn extractor_no_corta_en_fence_markdown_interno_ni_inventa_en_prose_sin_cierre() {
+        let specs = [ToolSpec {
+            name: "write".to_owned(),
+            description: String::new(),
+            schema: Value::Null,
+        }];
+        let con_markdown_interno = concat!(
+            "Escribo la guía.\n",
+            "```orus-tool\n",
+            "{\"tool\":\"write\",\"args\":{\"path\":\"/tmp/guia.md\",\"content\":\"# Título\n",
+            "\n```rust\nfn main() {}\n```\n\"}}\n",
+            "```\n",
+            "Hecho."
+        );
+        let (limpio, llamadas) = extraer_orus_tools(con_markdown_interno, &specs);
+        assert_eq!(llamadas.len(), 1);
+        assert!(!llamadas[0].invalid_args);
+        assert_eq!(llamadas[0].name, "write");
+        assert!(
+            llamadas[0].args["content"]
+                .as_str()
+                .expect("content")
+                .contains("```rust"),
+            "{:?}",
+            llamadas[0].args
+        );
+        assert!(limpio.contains("Escribo la guía."), "{limpio}");
+        assert!(limpio.contains("Hecho."), "{limpio}");
+
+        let sin_cierre = "Ejemplo de uso: ```orus-tool no es una llamada real y sigue texto útil";
+        let (limpio_sin_cierre, llamadas_sin_cierre) = extraer_orus_tools(sin_cierre, &specs);
+        assert!(llamadas_sin_cierre.is_empty());
+        assert!(limpio_sin_cierre.contains("sigue texto útil"));
+    }
+
+    #[test]
+    fn bloque_roto_sin_tool_no_culpa_a_la_primera_spec_y_puente_respeta_specs() {
+        let specs = [ToolSpec {
+            name: "read".to_owned(),
+            description: String::new(),
+            schema: Value::Null,
+        }];
+        let (limpio, llamadas) = extraer_orus_tools("```orus-tool\n{no_es_json}\n```", &specs);
+        assert!(limpio.is_empty());
+        assert_eq!(llamadas.len(), 1);
+        assert!(llamadas[0].invalid_args);
+        assert_eq!(llamadas[0].name, "orus_tool_invalido");
+
+        let mut msgs = vec![MensajeCerebro {
+            role: "user".to_owned(),
+            content: Some("lee readme".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }];
+        inyectar_puente_local(&mut msgs, &specs, "/repo");
+        let texto = msgs[0].content.as_deref().unwrap_or_default();
+        assert!(texto.contains("* read:"));
+        assert!(!texto.contains("* bash:"));
+        assert!(!texto.contains("* write:"));
     }
 }

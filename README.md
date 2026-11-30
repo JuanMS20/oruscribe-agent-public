@@ -23,7 +23,7 @@ El modo inicial es **Pedir permiso**. Sin carpetas permitidas no se cargan herra
 
 ## Compatibilidad del binario de Linux
 
-El `.tar.gz` se compila en el runner `ubuntu-latest` del CI. Su glibc mínima es la de ese runner y se guarda en `GLIBC_BASELINE.txt` dentro del paquete; `install.sh` la compara con la del equipo antes de copiar. En una distro con glibc más vieja el binario publicado no arranca: compila desde el fuente en ese equipo. No hay build musl, AppImage ni Flatpak.
+El `.tar.gz` de Linux se compila **solo** en el workflow `Release Linux`, fijado al runner `ubuntu-22.04` (glibc **2.35**). `GLIBC_BASELINE.txt` viaja dentro del paquete, `install.sh` compara esa base con la del equipo antes de copiar y el workflow falla si la base sube de 2.35. El paquete arranca en **Ubuntu 22.04+**, **Debian 12+**, **Fedora** y **Arch** (todas con `libwebkit2gtk-4.1`); Debian 11 y Ubuntu 20.04 no tienen WebKitGTK 4.1 y quedan fuera de soporte. Un workflow semanal instala y pinta el paquete publicado en Debian 12, Fedora y Arch. No hay build musl, AppImage ni Flatpak: WebKitGTK y GTK son bibliotecas dinámicas del sistema.
 
 ## Compilar y ejecutar
 
@@ -49,7 +49,7 @@ Para el test E2E completo del turno del agente con el proveedor falso:
 
 ```powershell
 cargo build --workspace --locked --bin fake-provider -j 1
-cargo test --workspace --locked --test agent_turno -j 1 -- --ignored
+cargo test -p orus-app --locked --test integracion -j 1 -- --ignored agent_turno::
 ```
 
 ## Estructura del workspace (12 crates + 1 helper de test)

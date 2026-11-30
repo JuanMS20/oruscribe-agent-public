@@ -149,7 +149,7 @@ export async function loadSettings() {
     pintarToggle("#autostart-toggle", st.autostart);
     const btn = $("#autostart-toggle");
     const filaAutostart = btn.parentElement;
-    if (filaAutostart) filaAutostart.style.display = st.platform === "windows" ? "" : "none";
+    if (filaAutostart) filaAutostart.style.display = st.platform === "windows" || st.platform === "linux" ? "" : "none";
     pintarToggle("#autoupdate-toggle", st.autoUpdate);
     pintarToggle("#telemetry-toggle", st.telemetry);
     paintDoorbell(!!st.doorbell);
@@ -180,7 +180,7 @@ export async function loadSettings() {
 // la hacía; por eso Osman no pudo confirmar si abría sola.
 let autostartAskedThisRun = false;
 export function maybeAskAutostart() {
-  if (autostartAskedThisRun || !S.settings || !S.setup || S.settings.platform !== "windows") return;
+  if (autostartAskedThisRun || !S.settings || !S.setup || (S.settings.platform !== "windows" && S.settings.platform !== "linux")) return;
   if (!S.setup.installed || S.settings.autostart || S.settings.autostartAsked) return;
   autostartAskedThisRun = true;
   showEl($("#autostart-prompt"), true);
@@ -334,7 +334,7 @@ export async function loadSetup() {
     S.setup = null;
   }
   const row = $("#uninstall-row");
-  if (row) row.style.display = S.setup && S.setup.installed && S.setup.platform === "windows" ? "flex" : "none";
+  if (row) row.style.display = S.setup && S.setup.installed && (S.setup.platform === "windows" || S.setup.platform === "linux") ? "flex" : "none";
   if (S.setup && S.setup.portable) render();
 }
 

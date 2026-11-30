@@ -9,7 +9,8 @@ import tempfile
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
-WORKFLOWS = (".github/workflows/ci.yml", ".github/workflows/release-linux.yml")
+# El paquete publicable de Linux sale solo de Release Linux (ver BUG glibc 0.8.7).
+WORKFLOWS = (".github/workflows/release-linux.yml",)
 EXTRACCION = re.compile(r"^\s*version=\$\(sed[^\n]*Cargo\.toml[^\n]*\)\s*$", re.MULTILINE)
 
 
@@ -55,7 +56,7 @@ def main():
             print(f"  {fallo}")
         return 1
 
-    print("OK: ambos workflows extraen la versión Linux con CRLF y LF")
+    print("OK: Release Linux extrae la versión con CRLF y LF")
     return 0
 
 

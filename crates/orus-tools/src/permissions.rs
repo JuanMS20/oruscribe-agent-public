@@ -31,20 +31,12 @@ fn igual(a: &str, b: &str) -> bool {
 
 /// Dice si la llamada admite una regla recordada y cuál es su patrón.
 ///
-/// Elegibles: `local_run_command` (patrón `program:<programa>`, sin distinguir
-/// mayúsculas) y las herramientas MCP de la organización (patrón `tool`). Las
-/// herramientas locales (`local_*`, `read`, `write`, `edit`, `bash`) nunca
-/// admiten una regla global `"tool"` para evitar aprobar escrituras o comandos
-/// arbitrarios de forma permanente.
-pub fn eligible(nombre: &str, args: &Value, risk: Risk) -> Option<String> {
+/// Elegibles: las herramientas MCP de la organización con riesgo de escritura o
+/// ejecución (patrón `tool`). Las herramientas locales (`read`, `write`, `edit`,
+/// `bash`) nunca admiten una regla global `"tool"` para evitar aprobar
+/// escrituras o comandos arbitrarios de forma permanente.
+pub fn eligible(nombre: &str, _args: &Value, risk: Risk) -> Option<String> {
     let nombre = nombre.trim();
-    if nombre == "local_run_command" {
-        let program = args.get("program")?.as_str()?.trim();
-        if program.is_empty() {
-            return None;
-        }
-        return Some(format!("program:{program}"));
-    }
     if nombre.starts_with("local_") || matches!(nombre, "read" | "write" | "edit" | "bash") {
         return None;
     }
@@ -211,34 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn eligible_run_command_uses_program_pattern() {
-        let args = json!({"program": "git", "args": ["status"]});
-        assert_eq!(
-            eligible("local_run_command", &args, Risk::Exec),
-            Some("program:git".to_owned())
-        );
-        assert_eq!(
-            eligible(
-                " local_run_command ",
-                &json!({"program": "  git  "}),
-                Risk::Exec
-            ),
-            Some("program:git".to_owned()),
-            "el nombre y el programa se recortan"
-        );
-        assert_eq!(
-            eligible("local_run_command", &json!({"args": []}), Risk::Exec),
-            None,
-            "sin programa no admite regla"
-        );
-        assert_eq!(
-            eligible("local_run_command", &json!({"program": "  "}), Risk::Exec),
-            None,
-            "un programa vacío no admite regla"
-        );
-    }
-
-    #[test]
     fn eligible_mcp_tool_uses_tool() {
         let args = json!({"title": "x"});
         assert_eq!(
@@ -257,11 +221,11 @@ mod tests {
     }
 
     #[test]
-    fn eligible_local_tools_except_run_command_are_not() {
+    fn eligible_local_tools_are_not() {
         assert_eq!(
-            eligible("local_write_file", &json!({"path": "c:/x"}), Risk::Write),
+            eligible("write", &json!({"path": "c:/x"}), Risk::Write),
             None,
-            "las herramientas locales no admiten reglas, salvo local_run_command"
+            "las herramientas locales no admiten reglas"
         );
         assert_eq!(
             eligible("bash", &json!({"command": "git status"}), Risk::Exec),
@@ -288,19 +252,13 @@ mod tests {
     #[test]
     fn remember_is_case_insensitive_and_idempotent() {
         en_datos_aislados("remember_is_case_insensitive_and_idempotent", || {
-            let primera =
-                remember("local_run_command", "program:GIT", "").expect("recordar la primera");
-            assert!(check(
-                "local_run_command",
-                &json!({"program": "git"}),
-                Risk::Exec
-            ));
-            let segunda =
-                remember("local_run_command", "program:git", "").expect("recordar otra vez");
+            let primera = remember("create_task", "TOOL", "").expect("recordar la primera");
+            assert!(check("create_task", &json!({"title": "x"}), Risk::Write));
+            let segunda = remember("CREATE_TASK", "tool", "").expect("recordar otra vez");
             assert_eq!(primera.id, segunda.id, "mismo tool y patrón, mismo id");
             let reglas = list();
             assert_eq!(reglas.len(), 1, "recordar dos veces no duplica");
-            assert_eq!(reglas[0].pattern, "program:GIT", "se conserva la primera");
+            assert_eq!(reglas[0].pattern, "TOOL", "se conserva la primera");
         });
     }
 
@@ -311,35 +269,19 @@ mod tests {
             ajustes.agent.mode = "autonomous".to_owned();
             orus_config::save(ajustes).expect("guardar el modo");
 
-            let r1 = remember("local_run_command", "program:git", "").expect("recordar");
-            assert_eq!(r1.id, "4ed073f77c0b", "id de 12 hex estable");
-            let r2 = remember("local_run_command", "program:git", "").expect("recordar de nuevo");
+            let r1 = remember("create_task", "tool", "").expect("recordar");
+            assert_eq!(r1.id, "2a21de22d475", "id de 12 hex estable");
+            let r2 = remember("create_task", "tool", "").expect("recordar de nuevo");
             assert_eq!(r1.id, r2.id);
             let reglas = list();
             assert_eq!(reglas.len(), 1);
 
-            assert!(check(
-                "local_run_command",
-                &json!({"program": "git"}),
-                Risk::Exec
-            ));
-            assert!(check(
-                "local_run_command",
-                &json!({"program": "GIT"}),
-                Risk::Exec
-            ));
-            assert!(!check(
-                "local_run_command",
-                &json!({"program": "npm"}),
-                Risk::Exec
-            ));
+            assert!(check("create_task", &json!({"title": "x"}), Risk::Write));
+            assert!(!check("create_task", &json!({"title": "x"}), Risk::Read));
+            assert!(!check("create_period", &json!({"title": "x"}), Risk::Write));
 
             assert!(revoke(&reglas[0].id).expect("revocar"));
-            assert!(!check(
-                "local_run_command",
-                &json!({"program": "git"}),
-                Risk::Exec
-            ));
+            assert!(!check("create_task", &json!({"title": "x"}), Risk::Write));
             assert!(!revoke("no-existe").expect("revocar un id desconocido"));
             assert!(matches!(revoke("   "), Err(Error::FaltaId)));
             assert!(matches!(
@@ -403,10 +345,10 @@ mod tests {
     fn readonly_policy_still_denies() {
         en_datos_aislados("readonly_policy_still_denies", || {
             modo_solo_lectura();
-            remember("local_run_command", "program:git", "").expect("recordar");
-            let args = json!({"program": "git"});
+            remember("create_task", "tool", "").expect("recordar");
+            let args = json!({"title": "x"});
             assert!(
-                check("local_run_command", &args, Risk::Exec),
+                check("create_task", &args, Risk::Write),
                 "la regla quedó recordada"
             );
             assert_eq!(
@@ -418,7 +360,7 @@ mod tests {
             // no llega a `check`.
             let permitida = match decide(Some(Mode::ReadOnly), Some(Risk::Exec)) {
                 Decision::Allow => true,
-                Decision::AskUser => check("local_run_command", &args, Risk::Exec),
+                Decision::AskUser => check("create_task", &args, Risk::Write),
                 Decision::Deny => false,
             };
             assert!(!permitida, "una regla recordada no puede abrir un Deny");

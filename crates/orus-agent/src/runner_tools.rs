@@ -715,6 +715,22 @@ mod tests {
 
     const PLAN_TEXTO: &str = "1) leo el archivo; 2) lo reescribo con el cambio";
 
+    fn guion_con_plan(herramienta: &str) -> Vec<ChatReply> {
+        vec![
+            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
+            respuesta_llamada("c1", herramienta, json!({})),
+            respuesta_texto("listo"),
+        ]
+    }
+
+    fn aprobador(respuesta: bool) -> ApproveFn {
+        Arc::new(move |_: &ToolCall| -> Result<bool, ToolError> { Ok(respuesta) })
+    }
+
+    fn aprobador_de_plan(respuesta: bool) -> PlanApproveFn {
+        Arc::new(move |_: &str| -> Result<bool, ToolError> { Ok(respuesta) })
+    }
+
     #[tokio::test]
     async fn llama_herramienta_y_luego_responde() {
         let leer = Arc::new(HerramientaFalsa::nueva("leer", Risk::Read, "contenido"));
@@ -798,20 +814,8 @@ mod tests {
     #[tokio::test]
     async fn pide_aprobacion_al_escribir() {
         let casos: Vec<(&str, Option<ApproveFn>, bool)> = vec![
-            (
-                "el usuario dice no",
-                Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-                    Ok(false)
-                })),
-                false,
-            ),
-            (
-                "el usuario dice sí",
-                Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-                    Ok(true)
-                })),
-                true,
-            ),
+            ("el usuario dice no", Some(aprobador(false)), false),
+            ("el usuario dice sí", Some(aprobador(true)), true),
             ("sin quien apruebe se niega", None, false),
             (
                 "si falla al preguntar, se niega",
@@ -833,11 +837,7 @@ mod tests {
             let (hist, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
             assert!(resultado.is_ok(), "{nombre}: Run falló: {resultado:?}");
-            assert_eq!(
-                escribir.ejecuciones(),
-                usize::from(ejecuta),
-                "{nombre}: ejecuciones"
-            );
+            assert_eq!(escribir.ejecuciones(), usize::from(ejecuta), "{nombre}");
             let querido = if ejecuta {
                 "escrito"
             } else {
@@ -849,7 +849,7 @@ mod tests {
 
     #[tokio::test]
     async fn recorta_resultado() {
-        let casos = [
+        for (nombre, salida) in [
             (
                 "texto largo",
                 format!("{}ERROR-FINAL", "a".repeat(20 << 10)),
@@ -858,8 +858,7 @@ mod tests {
                 "letras de dos bytes",
                 format!("x{}ERROR-FINAL", "ñ".repeat(10 << 10)),
             ),
-        ];
-        for (nombre, salida) in casos {
+        ] {
             let leer = Arc::new(HerramientaFalsa::nueva("leer", Risk::Read, &salida));
             let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
                 respuesta_llamada("c1", "leer", json!({})),
@@ -906,247 +905,190 @@ mod tests {
         assert_eq!(proveedor.llamadas(), 1);
     }
 
+    /// Las lecturas corren en paralelo conservando el orden; las escrituras y
+    /// cualquier herramienta que pida aprobación van de una en una.
     #[tokio::test]
-    async fn tools_en_paralelo_conservan_el_orden() {
-        let activos = Arc::new(AtomicUsize::new(0));
-        let maximo = Arc::new(AtomicUsize::new(0));
-        let a = Arc::new(HerramientaFalsa::nueva("leer_a", Risk::Read, "uno").lenta(
-            Duration::from_millis(30),
-            Arc::clone(&activos),
-            Arc::clone(&maximo),
-        ));
-        let b = Arc::new(HerramientaFalsa::nueva("leer_b", Risk::Read, "dos").lenta(
-            Duration::from_millis(30),
-            Arc::clone(&activos),
-            Arc::clone(&maximo),
-        ));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamadas(vec![("1", "leer_a", json!({})), ("2", "leer_b", json!({}))]),
-            respuesta_texto("listo"),
-        ]));
-        let mut runner = preparar(
-            &proveedor,
-            Mode::ReadOnly,
-            vec![como_tool(&a), como_tool(&b)],
+    async fn concurrencia_segun_riesgo_y_aprobacion() {
+        type Caso = (
+            &'static str,
+            Mode,
+            [(&'static str, Risk); 2],
+            Option<bool>,
+            bool,
         );
-
-        let (hist, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert!(
-            maximo.load(Ordering::SeqCst) >= 2,
-            "no corrió en paralelo (máximo visto: {})",
-            maximo.load(Ordering::SeqCst)
-        );
-        let salidas: Vec<&str> = hist
-            .iter()
-            .filter(|mensaje| mensaje.role == "tool")
-            .map(|mensaje| mensaje.content.as_str())
-            .collect();
-        assert_eq!(salidas, ["uno", "dos"]);
-    }
-
-    #[tokio::test]
-    async fn en_autonomo_las_escrituras_no_corren_en_paralelo() {
-        let activos = Arc::new(AtomicUsize::new(0));
-        let maximo = Arc::new(AtomicUsize::new(0));
-        let a = Arc::new(
-            HerramientaFalsa::nueva("escribir_a", Risk::Write, "uno").lenta(
-                Duration::from_millis(30),
-                Arc::clone(&activos),
-                Arc::clone(&maximo),
+        let casos: Vec<Caso> = vec![
+            (
+                "lecturas en paralelo",
+                Mode::ReadOnly,
+                [("leer_a", Risk::Read), ("leer_b", Risk::Read)],
+                None,
+                true,
             ),
-        );
-        let b = Arc::new(
-            HerramientaFalsa::nueva("escribir_b", Risk::Write, "dos").lenta(
-                Duration::from_millis(30),
-                Arc::clone(&activos),
-                Arc::clone(&maximo),
+            (
+                "escrituras en autónomo",
+                Mode::Autonomous,
+                [("escribir_a", Risk::Write), ("escribir_b", Risk::Write)],
+                None,
+                false,
             ),
-        );
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamadas(vec![
-                ("1", "escribir_a", json!({})),
-                ("2", "escribir_b", json!({})),
-            ]),
-            respuesta_texto("listo"),
-        ]));
-        let mut runner = preparar(
-            &proveedor,
-            Mode::Autonomous,
-            vec![como_tool(&a), como_tool(&b)],
-        );
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert!(
-            maximo.load(Ordering::SeqCst) <= 1,
-            "dos escrituras corrieron a la vez (máximo visto: {})",
-            maximo.load(Ordering::SeqCst)
-        );
-    }
-
-    #[tokio::test]
-    async fn una_herramienta_que_pide_aprobacion_vuelve_secuencial() {
-        let activos = Arc::new(AtomicUsize::new(0));
-        let maximo = Arc::new(AtomicUsize::new(0));
-        let lenta = Arc::new(
-            HerramientaFalsa::nueva("leer_lenta", Risk::Read, "lenta").lenta(
-                Duration::from_millis(30),
-                Arc::clone(&activos),
-                Arc::clone(&maximo),
+            (
+                "la aprobación serializa",
+                Mode::Ask,
+                [("leer_lenta", Risk::Read), ("escribir", Risk::Write)],
+                Some(true),
+                false,
             ),
-        );
-        let escribe = Arc::new(
-            HerramientaFalsa::nueva("escribir", Risk::Write, "escrita").lenta(
-                Duration::from_millis(30),
-                Arc::clone(&activos),
-                Arc::clone(&maximo),
+        ];
+        for (nombre, modo, herramientas, aprobar, en_paralelo) in casos {
+            let activos = Arc::new(AtomicUsize::new(0));
+            let maximo = Arc::new(AtomicUsize::new(0));
+            let a = Arc::new(
+                HerramientaFalsa::nueva(herramientas[0].0, herramientas[0].1, "uno").lenta(
+                    Duration::from_millis(30),
+                    Arc::clone(&activos),
+                    Arc::clone(&maximo),
+                ),
+            );
+            let b = Arc::new(
+                HerramientaFalsa::nueva(herramientas[1].0, herramientas[1].1, "dos").lenta(
+                    Duration::from_millis(30),
+                    Arc::clone(&activos),
+                    Arc::clone(&maximo),
+                ),
+            );
+            let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
+                respuesta_llamadas(vec![
+                    ("1", herramientas[0].0, json!({})),
+                    ("2", herramientas[1].0, json!({})),
+                ]),
+                respuesta_texto("listo"),
+            ]));
+            let mut runner = preparar(&proveedor, modo, vec![como_tool(&a), como_tool(&b)]);
+            if let Some(aprobar) = aprobar {
+                runner.approve = Some(aprobador(aprobar));
+            }
+
+            let (hist, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
+
+            assert!(resultado.is_ok(), "{nombre}: Run falló: {resultado:?}");
+            let visto = maximo.load(Ordering::SeqCst);
+            if en_paralelo {
+                assert!(
+                    visto >= 2,
+                    "{nombre}: no corrió en paralelo (máximo visto: {visto})"
+                );
+                let salidas: Vec<&str> = hist
+                    .iter()
+                    .filter(|mensaje| mensaje.role == "tool")
+                    .map(|mensaje| mensaje.content.as_str())
+                    .collect();
+                assert_eq!(salidas, ["uno", "dos"], "{nombre}: el orden se perdió");
+            } else {
+                assert!(
+                    visto <= 1,
+                    "{nombre}: corrió en paralelo (máximo visto: {visto})"
+                );
+            }
+        }
+    }
+
+    /// Un plan aprobado abre las escrituras; uno rechazado las deja
+    /// preguntando.
+    #[tokio::test]
+    async fn plan_aprobado_abre_escrituras_y_rechazado_las_deja_preguntando() {
+        for (nombre, aprobado) in [("aprobado", true), ("rechazado", false)] {
+            let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
+            let proveedor = Arc::new(ProveedorFalso::nuevo(guion_con_plan("escribir")));
+            let (pasos, emit) = colector();
+            let preguntas = Arc::new(AtomicUsize::new(0));
+            let contador = Arc::clone(&preguntas);
+            let plan_visto = Arc::new(Mutex::new(String::new()));
+            let visto = Arc::clone(&plan_visto);
+            let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&escribir)]);
+            runner.approve = Some(Arc::new(move |_: &ToolCall| -> Result<bool, ToolError> {
+                contador.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            }));
+            runner.plan_approve = Some(Arc::new(move |plan: &str| -> Result<bool, ToolError> {
+                *visto.lock().expect("el plan visto") = plan.to_owned();
+                Ok(aprobado)
+            }));
+            runner.emit = Some(emit);
+
+            let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
+
+            assert!(resultado.is_ok(), "{nombre}: Run falló: {resultado:?}");
+            assert_eq!(escribir.ejecuciones(), usize::from(aprobado), "{nombre}");
+            assert_eq!(
+                preguntas.load(Ordering::SeqCst),
+                usize::from(!aprobado),
+                "{nombre}: la escritura preguntó cuando no debía"
+            );
+            if aprobado {
+                assert!(
+                    plan_visto
+                        .lock()
+                        .expect("el plan visto")
+                        .contains("reescribo"),
+                    "PlanApprove no vio el plan completo"
+                );
+                assert_eq!(
+                    tipos(&pasos),
+                    "plan,tool_result,tool_call,tool_result,answer"
+                );
+            }
+        }
+    }
+
+    /// Un plan aprobado no abre la ejecución de programas ni salta las
+    /// denegaciones de solo lectura.
+    #[tokio::test]
+    async fn plan_no_abre_exec_ni_salta_solo_lectura() {
+        for (nombre, modo, herramienta, riesgo, preguntas, ejecuciones) in [
+            (
+                "exec pregunta siempre",
+                Mode::Ask,
+                "ejecutar",
+                Risk::Exec,
+                1,
+                1,
             ),
-        );
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamadas(vec![
-                ("1", "leer_lenta", json!({})),
-                ("2", "escribir", json!({})),
-            ]),
-            respuesta_texto("listo"),
-        ]));
-        let mut runner = preparar(
-            &proveedor,
-            Mode::Ask,
-            vec![como_tool(&lenta), como_tool(&escribe)],
-        );
-        runner.approve = Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-            Ok(true)
-        }));
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert!(
-            maximo.load(Ordering::SeqCst) <= 1,
-            "con una herramienta que pide aprobación no se paraleliza (máximo visto: {})",
-            maximo.load(Ordering::SeqCst)
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_aprobado_abre_escrituras() {
-        let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_llamada("c1", "escribir", json!({})),
-            respuesta_texto("listo"),
-        ]));
-        let (pasos, emit) = colector();
-        let aprobaciones = Arc::new(AtomicUsize::new(0));
-        let contador = Arc::clone(&aprobaciones);
-        let plan_visto = Arc::new(Mutex::new(String::new()));
-        let visto = Arc::clone(&plan_visto);
-        let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&escribir)]);
-        runner.approve = Some(Arc::new(move |_: &ToolCall| -> Result<bool, ToolError> {
-            contador.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
-        }));
-        runner.plan_approve = Some(Arc::new(move |plan: &str| -> Result<bool, ToolError> {
-            *visto.lock().expect("el plan visto") = plan.to_owned();
-            Ok(true)
-        }));
-        runner.emit = Some(emit);
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 1);
-        assert_eq!(aprobaciones.load(Ordering::SeqCst), 0);
-        assert!(
-            plan_visto
-                .lock()
-                .expect("el plan visto")
-                .contains("reescribo"),
-            "PlanApprove no vio el plan completo"
-        );
-        assert_eq!(
-            tipos(&pasos),
-            "plan,tool_result,tool_call,tool_result,answer"
-        );
-    }
-
-    #[tokio::test]
-    async fn plan_rechazado_mantiene_preguntas() {
-        let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_llamada("c1", "escribir", json!({})),
-            respuesta_texto("listo"),
-        ]));
-        let preguntas = Arc::new(AtomicUsize::new(0));
-        let contador = Arc::clone(&preguntas);
-        let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&escribir)]);
-        runner.approve = Some(Arc::new(move |_: &ToolCall| -> Result<bool, ToolError> {
-            contador.fetch_add(1, Ordering::SeqCst);
-            Ok(false)
-        }));
-        runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> { Ok(false) }));
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 0);
-        assert_eq!(preguntas.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn plan_no_abre_exec() {
-        let ejecutora = Arc::new(HerramientaFalsa::nueva("ejecutar", Risk::Exec, "corrida"));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_llamada("c1", "ejecutar", json!({})),
-            respuesta_texto("listo"),
-        ]));
-        let preguntas = Arc::new(AtomicUsize::new(0));
-        let contador = Arc::clone(&preguntas);
-        let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&ejecutora)]);
-        runner.approve = Some(Arc::new(
-            move |llamada: &ToolCall| -> Result<bool, ToolError> {
-                if llamada.name == "ejecutar" {
-                    contador.fetch_add(1, Ordering::SeqCst);
-                }
+            (
+                "solo lectura sigue denegando",
+                Mode::ReadOnly,
+                "escribir",
+                Risk::Write,
+                0,
+                0,
+            ),
+        ] {
+            let herramienta = Arc::new(HerramientaFalsa::nueva(herramienta, riesgo, "corrida"));
+            let proveedor = Arc::new(ProveedorFalso::nuevo(guion_con_plan(
+                herramienta.nombre.as_str(),
+            )));
+            let preguntas_vistas = Arc::new(AtomicUsize::new(0));
+            let contador = Arc::clone(&preguntas_vistas);
+            let mut runner = preparar(&proveedor, modo, vec![como_tool(&herramienta)]);
+            runner.approve = Some(Arc::new(move |_: &ToolCall| -> Result<bool, ToolError> {
+                contador.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
-            },
-        ));
-        runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> { Ok(true) }));
+            }));
+            runner.plan_approve = Some(aprobador_de_plan(true));
 
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
+            let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert_eq!(preguntas.load(Ordering::SeqCst), 1, "exec pregunta siempre");
-        assert_eq!(ejecutora.ejecuciones(), 1);
-    }
-
-    #[tokio::test]
-    async fn plan_no_rompe_solo_lectura() {
-        let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_llamada("c1", "escribir", json!({})),
-            respuesta_texto("listo"),
-        ]));
-        let preguntas = Arc::new(AtomicUsize::new(0));
-        let contador = Arc::clone(&preguntas);
-        let mut runner = preparar(&proveedor, Mode::ReadOnly, vec![como_tool(&escribir)]);
-        runner.approve = Some(Arc::new(move |_: &ToolCall| -> Result<bool, ToolError> {
-            contador.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
-        }));
-        runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> { Ok(true) }));
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 0);
-        assert_eq!(preguntas.load(Ordering::SeqCst), 0, "una Deny no pregunta");
+            assert!(resultado.is_ok(), "{nombre}: Run falló: {resultado:?}");
+            assert_eq!(
+                preguntas_vistas.load(Ordering::SeqCst),
+                preguntas,
+                "{nombre}: preguntas"
+            );
+            assert_eq!(
+                herramienta.ejecuciones(),
+                ejecuciones,
+                "{nombre}: ejecuciones"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1173,7 +1115,7 @@ mod tests {
 
         let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
+        assert!(resultado.is_ok(), "Run Falló: {resultado:?}");
         assert_eq!(
             plan_preguntado.load(Ordering::SeqCst),
             0,
@@ -1183,41 +1125,30 @@ mod tests {
         assert_eq!(escribir.ejecuciones(), 1);
     }
 
+    /// Sin quien apruebe el plan (o si la pregunta falla) no se abre nada.
     #[tokio::test]
-    async fn sin_quien_apruebe_plan_se_niega_todo() {
-        let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_llamada("c1", "escribir", json!({})),
-            respuesta_texto("listo"),
-        ]));
-        let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&escribir)]);
+    async fn sin_plan_aprobado_no_se_abre_nada() {
+        for (nombre, falla_al_preguntar) in
+            [("sin quien apruebe", false), ("la pregunta falla", true)]
+        {
+            let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
+            let proveedor = Arc::new(ProveedorFalso::nuevo(guion_con_plan("escribir")));
+            let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&escribir)]);
+            if falla_al_preguntar {
+                runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> {
+                    Err(ToolError::Message("la ventana se cerró".to_owned()))
+                }));
+            }
 
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
+            let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 0);
-    }
-
-    #[tokio::test]
-    async fn plan_que_falla_al_preguntar_cuenta_como_no() {
-        let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_texto("listo"),
-        ]));
-        let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&escribir)]);
-        runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> {
-            Err(ToolError::Message("la ventana se cerró".to_owned()))
-        }));
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        assert!(
-            !runner.plan_aprobado.load(Ordering::SeqCst),
-            "el run quedó marcado como aprobado"
-        );
+            assert!(resultado.is_ok(), "{nombre}: Run Falló: {resultado:?}");
+            assert_eq!(escribir.ejecuciones(), 0, "{nombre}: escribió");
+            assert!(
+                !runner.plan_aprobado.load(Ordering::SeqCst),
+                "{nombre}: el run quedó marcado como aprobado"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1249,66 +1180,20 @@ mod tests {
         assert_eq!(visto.args, json!("Paso 1\nPaso 2 <b>html</b>"));
     }
 
-    fn runner_con_plan(
-        proveedor: &Arc<ProveedorFalso>,
-        herramienta: &Arc<HerramientaFalsa>,
-        plan_si: bool,
-    ) -> Runner {
-        let mut runner = preparar(proveedor, Mode::Ask, vec![como_tool(herramienta)]);
-        runner.approve = Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-            Ok(false)
-        }));
-        runner.plan_approve = Some(Arc::new(move |_: &str| -> Result<bool, ToolError> {
-            Ok(plan_si)
-        }));
-        runner
-    }
-
-    #[tokio::test]
-    async fn plan_grant_no_se_filtra_a_otro_runner() {
-        let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
-        let guion = || {
-            vec![
-                respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-                respuesta_llamada("c1", "escribir", json!({})),
-                respuesta_texto("listo"),
-            ]
-        };
-        let proveedor_uno = Arc::new(ProveedorFalso::nuevo(guion()));
-        let mut uno = runner_con_plan(&proveedor_uno, &escribir, true);
-
-        let (_, resultado) = uno.run(&pedido(), &CancelToken::new()).await;
-        assert!(resultado.is_ok(), "run 1 falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 1, "run 1 debía escribir");
-
-        let proveedor_dos = Arc::new(ProveedorFalso::nuevo(guion()));
-        let mut dos = runner_con_plan(&proveedor_dos, &escribir, false);
-
-        let (_, resultado) = dos.run(&pedido(), &CancelToken::new()).await;
-        assert!(resultado.is_ok(), "run 2 falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 1, "run 2 heredó el grant del run 1");
-    }
-
     #[tokio::test]
     async fn plan_no_abre_riesgo_desconocido() {
         // `Tool::risk()` devuelve `None` para el riesgo desconocido; `Decide`
         // lo niega antes de que el plan aprobado pueda abrir nada
         let misterio =
             Arc::new(HerramientaFalsa::nueva("misterio", Risk::Read, "corrió").sin_riesgo());
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
-            respuesta_llamada("m1", "misterio", json!({})),
-            respuesta_texto("listo"),
-        ]));
+        let proveedor = Arc::new(ProveedorFalso::nuevo(guion_con_plan("misterio")));
         let mut runner = preparar(&proveedor, Mode::Ask, vec![como_tool(&misterio)]);
-        runner.approve = Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-            Ok(true)
-        }));
-        runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> { Ok(true) }));
+        runner.approve = Some(aprobador(true));
+        runner.plan_approve = Some(aprobador_de_plan(true));
 
         let (hist, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
+        assert!(resultado.is_ok(), "Run Falló: {resultado:?}");
         assert!(
             runner.plan_aprobado.load(Ordering::SeqCst),
             "el plan debía quedar aprobado para probar que no abre el riesgo desconocido"
@@ -1321,37 +1206,48 @@ mod tests {
         assert_eq!(hist[4].content, "permiso denegado");
     }
 
+    /// `propose_plan` solo se ofrece donde puede cambiar una decisión: en modo
+    /// preguntar y con alguien que conteste.
     #[tokio::test]
-    async fn ofrece_plan_con_quien_preguntar() {
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![respuesta_texto("ok")]));
-        let mut runner = preparar(&proveedor, Mode::Ask, Vec::new());
-        runner.approve = Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-            Ok(true)
-        }));
+    async fn ofrece_plan_solo_donde_cambia_la_decision() {
+        for (nombre, modo, con_approve, con_plan_approve, ofrecido) in [
+            ("con quien apruebe", Mode::Ask, true, false, true),
+            ("con quien apruebe el plan", Mode::Ask, false, true, true),
+            ("sin quien conteste", Mode::Ask, false, false, false),
+            (
+                "autónomo no cambia nada",
+                Mode::Autonomous,
+                true,
+                false,
+                false,
+            ),
+            (
+                "solo lectura no cambia nada",
+                Mode::ReadOnly,
+                true,
+                false,
+                false,
+            ),
+        ] {
+            let proveedor = Arc::new(ProveedorFalso::nuevo(vec![respuesta_texto("ok")]));
+            let mut runner = preparar(&proveedor, modo, Vec::new());
+            if con_approve {
+                runner.approve = Some(aprobador(true));
+            }
+            if con_plan_approve {
+                runner.plan_approve = Some(aprobador_de_plan(true));
+            }
 
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
+            let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        let ofertas = proveedor.ofertas();
-        assert!(
-            ofrece_plan(&ofertas[0]),
-            "propose_plan debía ofrecerse cuando Approve existe"
-        );
-    }
-
-    #[tokio::test]
-    async fn no_ofrece_plan_sin_quien_conteste() {
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![respuesta_texto("ok")]));
-        let mut runner = preparar(&proveedor, Mode::Ask, Vec::new());
-
-        let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
-        let ofertas = proveedor.ofertas();
-        assert!(
-            !ofrece_plan(&ofertas[0]),
-            "propose_plan no debía ofrecerse sin Approve ni PlanApprove"
-        );
+            assert!(resultado.is_ok(), "{nombre}: Run Falló: {resultado:?}");
+            let ofertas = proveedor.ofertas();
+            assert_eq!(
+                ofrece_plan(&ofertas[0]),
+                ofrecido,
+                "{nombre}: propose_plan mal ofrecido"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1374,7 +1270,7 @@ mod tests {
 
         let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
 
-        assert!(resultado.is_ok(), "Run falló: {resultado:?}");
+        assert!(resultado.is_ok(), "Run Falló: {resultado:?}");
         assert_eq!(
             preguntas.load(Ordering::SeqCst),
             0,
@@ -1382,9 +1278,30 @@ mod tests {
         );
     }
 
+    /// La aprobación del plan no se filtra a otro runner ni sobrevive a otro
+    /// run del mismo runner.
     #[tokio::test]
-    async fn plan_grant_no_sobrevive_a_otro_run() {
+    async fn plan_grant_no_se_filtra_ni_sobrevive() {
         let escribir = Arc::new(HerramientaFalsa::nueva("escribir", Risk::Write, "escrito"));
+        let guion = || guion_con_plan("escribir");
+        let proveedor_uno = Arc::new(ProveedorFalso::nuevo(guion()));
+        let mut uno = preparar(&proveedor_uno, Mode::Ask, vec![como_tool(&escribir)]);
+        uno.approve = Some(aprobador(false));
+        uno.plan_approve = Some(aprobador_de_plan(true));
+
+        let (_, resultado) = uno.run(&pedido(), &CancelToken::new()).await;
+        assert!(resultado.is_ok(), "run 1 falló: {resultado:?}");
+        assert_eq!(escribir.ejecuciones(), 1, "run 1 debía escribir");
+
+        let proveedor_dos = Arc::new(ProveedorFalso::nuevo(guion()));
+        let mut dos = preparar(&proveedor_dos, Mode::Ask, vec![como_tool(&escribir)]);
+        dos.approve = Some(aprobador(false));
+        dos.plan_approve = Some(aprobador_de_plan(false));
+
+        let (_, resultado) = dos.run(&pedido(), &CancelToken::new()).await;
+        assert!(resultado.is_ok(), "run 2 falló: {resultado:?}");
+        assert_eq!(escribir.ejecuciones(), 1, "run 2 heredó el grant del run 1");
+
         let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
             respuesta_llamada("p1", HERRAMIENTA_PROPOSE_PLAN, json!({"plan": PLAN_TEXTO})),
             respuesta_llamada("c1", "escribir", json!({})),
@@ -1399,11 +1316,11 @@ mod tests {
             contador.fetch_add(1, Ordering::SeqCst);
             Ok(false)
         }));
-        runner.plan_approve = Some(Arc::new(|_: &str| -> Result<bool, ToolError> { Ok(true) }));
+        runner.plan_approve = Some(aprobador_de_plan(true));
 
         let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
         assert!(resultado.is_ok(), "run 1 falló: {resultado:?}");
-        assert_eq!(escribir.ejecuciones(), 1, "run 1 debía escribir");
+        assert_eq!(escribir.ejecuciones(), 2, "run 1 debía escribir");
 
         let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
         assert!(resultado.is_ok(), "run 2 falló: {resultado:?}");
@@ -1412,27 +1329,11 @@ mod tests {
             1,
             "la escritura del run 2 no preguntó: heredó el permiso"
         );
-        assert_eq!(escribir.ejecuciones(), 1, "la escritura del run 2 corrió");
-    }
-
-    #[tokio::test]
-    async fn no_ofrece_plan_donde_no_cambia_nada() {
-        for modo in [Mode::Autonomous, Mode::ReadOnly] {
-            let proveedor = Arc::new(ProveedorFalso::nuevo(vec![respuesta_texto("ok")]));
-            let mut runner = preparar(&proveedor, modo, Vec::new());
-            runner.approve = Some(Arc::new(|_: &ToolCall| -> Result<bool, ToolError> {
-                Ok(true)
-            }));
-
-            let (_, resultado) = runner.run(&pedido(), &CancelToken::new()).await;
-
-            assert!(resultado.is_ok(), "{modo:?}: Run falló: {resultado:?}");
-            let ofertas = proveedor.ofertas();
-            assert!(
-                !ofrece_plan(&ofertas[0]),
-                "{modo:?}: propose_plan no debía ofrecerse"
-            );
-        }
+        assert_eq!(
+            escribir.ejecuciones(),
+            2,
+            "la escritura del run 2 no corrió"
+        );
     }
 
     fn llamada(id: &str, nombre: &str) -> ToolCall {
@@ -1444,11 +1345,11 @@ mod tests {
         }
     }
 
-    /// `task` tarda más que el plazo base y aun así termina: su plazo es
-    /// [`FACTOR_TAREA`] veces el de las demás. Antes del arreglo, las dos
-    /// llamadas se cortaban a los 100 ms.
+    /// El plazo de `task` es [`FACTOR_TAREA`] veces el base y aun así no es
+    /// infinito; el plazo declarado por la herramienta gana al base y deja
+    /// reportar su propio timeout interno antes del reloj externo.
     #[tokio::test]
-    async fn task_no_se_corta_con_el_plazo_de_las_demas() {
+    async fn plazos_de_las_herramientas() {
         let (tarea, leer) = (
             Arc::new(
                 HerramientaFalsa::nueva(HERRAMIENTA_TAREA, Risk::Read, "resumen").lenta(
@@ -1489,63 +1390,29 @@ mod tests {
             salidas[1], "error: context deadline exceeded",
             "una herramienta normal conserva el plazo base"
         );
-    }
 
-    /// El plazo que pide el modelo en los argumentos gana al plazo base del
-    /// runner: un `timeout: 120` no puede cortarse a los 60 s.
-    #[tokio::test]
-    async fn el_plazo_declarado_por_la_herramienta_gana_al_base() {
-        let lenta = Arc::new(
-            HerramientaFalsa::nueva("bash", Risk::Exec, "terminó")
-                .con_plazo(Duration::from_millis(400))
-                .lenta(
-                    Duration::from_millis(200),
-                    Arc::new(AtomicUsize::new(0)),
-                    Arc::new(AtomicUsize::new(0)),
-                ),
-        );
-        let proveedor = Arc::new(ProveedorFalso::nuevo(Vec::new()));
-        let runner = preparar(&proveedor, Mode::Autonomous, vec![como_tool(&lenta)]);
-        let mut despachador = Despachador::desde(&runner);
-        despachador.plazo_herramienta = Duration::from_millis(50);
-
-        let (salidas, _) = despachador
-            .turno(&[llamada("1", "bash")], &CancelToken::new())
-            .await;
-
-        assert_eq!(salidas[0], "terminó");
-    }
-
-    /// Con margen, el timeout interno de la herramienta termina y devuelve su
-    /// texto antes de que el reloj externo reporte `context deadline exceeded`.
-    #[tokio::test]
-    async fn el_margen_del_plazo_deja_reportar_el_timeout_interno() {
         const PARCIAL: &str = "el comando se pasó de 2m0s y se cortó. Salida: ORUS_PARCIAL";
-        let interna = Arc::new(
-            HerramientaFalsa::nueva("bash", Risk::Exec, PARCIAL)
-                .con_plazo(Duration::from_millis(400))
-                .lenta(
-                    Duration::from_millis(200),
-                    Arc::new(AtomicUsize::new(0)),
-                    Arc::new(AtomicUsize::new(0)),
-                ),
-        );
-        let proveedor = Arc::new(ProveedorFalso::nuevo(Vec::new()));
-        let runner = preparar(&proveedor, Mode::Autonomous, vec![como_tool(&interna)]);
-        let mut despachador = Despachador::desde(&runner);
-        despachador.plazo_herramienta = Duration::from_millis(50);
+        for (nombre, salida) in [("terminó", "terminó"), ("timeout interno", PARCIAL)] {
+            let herramienta = Arc::new(
+                HerramientaFalsa::nueva("bash", Risk::Exec, salida)
+                    .con_plazo(Duration::from_millis(400))
+                    .lenta(
+                        Duration::from_millis(200),
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::new(AtomicUsize::new(0)),
+                    ),
+            );
+            let runner = preparar(&proveedor, Mode::Autonomous, vec![como_tool(&herramienta)]);
+            let mut despachador = Despachador::desde(&runner);
+            despachador.plazo_herramienta = Duration::from_millis(50);
 
-        let (salidas, _) = despachador
-            .turno(&[llamada("1", "bash")], &CancelToken::new())
-            .await;
+            let (salidas, _) = despachador
+                .turno(&[llamada("1", "bash")], &CancelToken::new())
+                .await;
 
-        assert_eq!(salidas[0], PARCIAL);
-    }
+            assert_eq!(salidas[0], salida, "{nombre}: el plazo propio no ganó");
+        }
 
-    /// El plazo largo no es infinito: `task` sigue cortándose, solo que más
-    /// tarde (500 ms con el plazo base de 100 ms).
-    #[tokio::test]
-    async fn task_sigue_teniendo_plazo() {
         let tarea = Arc::new(
             HerramientaFalsa::nueva(HERRAMIENTA_TAREA, Risk::Read, "tarde").lenta(
                 Duration::from_millis(700),
@@ -1553,7 +1420,6 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
             ),
         );
-        let proveedor = Arc::new(ProveedorFalso::nuevo(Vec::new()));
         let runner = preparar(&proveedor, Mode::ReadOnly, vec![como_tool(&tarea)]);
         let mut despachador = Despachador::desde(&runner);
         despachador.plazo_herramienta = Duration::from_millis(100);

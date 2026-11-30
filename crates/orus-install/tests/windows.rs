@@ -12,9 +12,9 @@ use std::sync::Mutex;
 
 use orus_install::windows::{
     CLAVE_DESINSTALACION, CLAVE_DESINSTALACION_GO, CLAVE_INICIO, CreadorAccesos, Error, NOMBRE_APP,
-    NOMBRE_EXE, Registro, RutasAccesos, VALOR_AUTOSTART, Valor, activar_autostart,
-    actualizar_version, argumentos_desinstalacion, autostart_activo, desactivar_autostart,
-    entradas_oruscribe, escribir_entrada, guion, instalar, preparar_desinstalacion,
+    Registro, RutasAccesos, VALOR_AUTOSTART, Valor, activar_autostart, actualizar_version,
+    argumentos_desinstalacion, autostart_activo, desactivar_autostart, entradas_oruscribe,
+    escribir_entrada, guion, instalar, preparar_desinstalacion,
 };
 use orus_install::{Platform, Rutas};
 
@@ -264,7 +264,6 @@ fn claves_y_nombres_del_registro() {
     );
     assert_eq!(VALOR_AUTOSTART, "oruscribe-agente");
     assert_eq!(NOMBRE_APP, "Oruscribe Agente");
-    assert_eq!(NOMBRE_EXE, "Oruscribe Agente.exe");
 
     let temp = tempfile::tempdir().expect("carpeta temporal");
     let rutas = Rutas::new(Platform::Windows, temp.path());

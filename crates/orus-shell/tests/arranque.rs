@@ -8,11 +8,11 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use orus_auth::Store as _;
-use orus_shell::arranque::{Acciones, Salir};
+use orus_shell::arranque::{Acciones, Salir, Servidor};
 use serial_test::serial;
 
 /// Pide una ruta por HTTP/1.1 y devuelve la respuesta completa, con la línea
@@ -53,12 +53,56 @@ fn pedir_crudo(addr: &str, cookie: Option<&str>, ruta: &str) -> String {
     pedir_con(addr, "GET", ruta, cookie, &[])
 }
 
+/// Un único servidor para todo el archivo: antes cada prueba levantaba el
+/// arranque completo (~1 s por prueba, ~9 s en total). `#[serial]` garantiza
+/// que no haya dos pruebas hablando a la vez y el servidor vive lo que el
+/// proceso de test, que es justo lo que se quiere probar. Sin sesión guardada:
+/// estas pruebas miran la puerta del token, no la restauración.
+struct Compartido {
+    url: String,
+    _datos: tempfile::TempDir,
+    _servidor: Box<Servidor>,
+}
+
+static SERVIDOR: OnceLock<Compartido> = OnceLock::new();
+
+fn servidor_compartido() -> &'static Compartido {
+    SERVIDOR.get_or_init(|| {
+        let datos = tempfile::tempdir().expect("carpeta temporal");
+        // SAFETY: `#[serial]` impide que otra prueba del archivo lea el entorno
+        // mientras se fija; el servidor nace en este mismo hilo.
+        unsafe {
+            std::env::set_var("ORUSCRIBE_DATA_DIR", datos.path());
+            std::env::set_var("ORUSCRIBE_ALLOW_FILE_SECRETS", "1");
+        }
+        let salir: Salir = Arc::new(|| {});
+        let servidor = orus_shell::arranque::iniciar(Arc::new(Acciones::nuevas(salir)))
+            .expect("arrancar el servidor del shell");
+        Compartido {
+            url: servidor.url.clone(),
+            _datos: datos,
+            _servidor: Box::new(servidor),
+        }
+    })
+}
+
+/// Dirección local y token del servidor compartido.
+fn direccion() -> (&'static str, &'static str) {
+    let resto = servidor_compartido()
+        .url
+        .strip_prefix("http://")
+        .expect("URL local con http");
+    resto.split_once("/?token=").expect("URL con token")
+}
+
 #[test]
 #[serial]
+#[ignore = "restauración real: ~9 s de reintentos de conexión; corre con --ignored en el gate de release"]
 fn la_sesion_guardada_sale_de_connecting() {
+    // Servidor propio: esta prueba necesita una sesión vencida guardada antes
+    // del arranque; el servidor compartido se levanta sin sesión.
     let datos = tempfile::tempdir().expect("carpeta temporal");
     let ruta_datos = datos.path().to_path_buf();
-
     temp_env::with_vars(
         [
             ("ORUSCRIBE_DATA_DIR", Some(ruta_datos.as_os_str())),
@@ -118,49 +162,11 @@ fn la_sesion_guardada_sale_de_connecting() {
     );
 }
 
-/// Arranca el shell con una sesión vencida guardada y llama a `cuerpo` con la
-/// dirección local y el token de la URL. La restauración falla de inmediato
-/// contra un puerto cerrado, sin red ni backend real; lo que importa aquí es
-/// la puerta del token.
+/// Llama a `cuerpo` con la dirección y el token del servidor compartido. Todas
+/// estas pruebas miran la puerta del token y el origen, no la sesión.
 fn con_servidor_con_sesion_vencida(cuerpo: impl FnOnce(&str, &str)) {
-    let datos = tempfile::tempdir().expect("carpeta temporal");
-    let ruta_datos = datos.path().to_path_buf();
-
-    temp_env::with_vars(
-        [
-            ("ORUSCRIBE_DATA_DIR", Some(ruta_datos.as_os_str())),
-            (
-                "ORUSCRIBE_ALLOW_FILE_SECRETS",
-                Some(std::ffi::OsStr::new("1")),
-            ),
-        ],
-        || {
-            orus_config::editar(|settings| {
-                settings.endpoint = "http://127.0.0.1:1".to_owned();
-            })
-            .expect("guardar el endpoint de prueba");
-
-            let vencido: orus_auth::Token = serde_json::from_value(serde_json::json!({
-                "access_token": "token-de-prueba",
-                "expiry": "2020-01-01T00:00:00Z"
-            }))
-            .expect("token vencido");
-            orus_auth::FileStore::from_data_dir(&ruta_datos)
-                .save(vencido)
-                .expect("guardar la sesión");
-
-            let salir: Salir = Arc::new(|| {});
-            let servidor = orus_shell::arranque::iniciar(Arc::new(Acciones::nuevas(salir)))
-                .expect("arrancar el servidor del shell");
-
-            let resto = servidor
-                .url
-                .strip_prefix("http://")
-                .expect("URL local con http");
-            let (addr, token) = resto.split_once("/?token=").expect("URL con token");
-            cuerpo(addr, token);
-        },
-    );
+    let (addr, token) = direccion();
+    cuerpo(addr, token);
 }
 
 #[test]

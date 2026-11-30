@@ -219,3 +219,20 @@ fn setup_info_copia_la_aceptacion_guardada() {
 fn data_dir_removable_se_reexporta() {
     let _: fn() -> bool = orus_install::data_dir_removable;
 }
+
+#[test]
+fn linux_reconoce_oruscribe_prefix_como_instalado() {
+    let base = base_temporal();
+    let rutas = Rutas::new(Platform::Linux, base.path());
+    let prefijo = Path::new("/home/ana/apps/oruscribe");
+    let exe = prefijo.join("bin").join("oruscribe-agente");
+
+    assert!(
+        !rutas.running_from_install_con_entorno(&exe, Some(Path::new("/home/ana")), None),
+        "sin ORUSCRIBE_PREFIX el prefijo personalizado no cuenta"
+    );
+    assert!(
+        rutas.running_from_install_con_entorno(&exe, Some(Path::new("/home/ana")), Some(prefijo)),
+        "con ORUSCRIBE_PREFIX debe contar como instalado"
+    );
+}

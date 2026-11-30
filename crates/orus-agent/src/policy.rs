@@ -106,76 +106,66 @@ pub fn decide(mode: Option<Mode>, risk: Option<Risk>) -> Decision {
 mod tests {
     use super::*;
 
-    /// Los 11 casos.
+    /// Los 11 casos del contrato.
     #[test]
     fn decide_allow_ask_deny() {
         let casos = [
             (
-                "autónomo deja leer",
+                "autónomo leer",
                 Some(Mode::Autonomous),
                 Some(Risk::Read),
                 Decision::Allow,
             ),
             (
-                "autónomo deja escribir",
+                "autónomo escribir",
                 Some(Mode::Autonomous),
                 Some(Risk::Write),
                 Decision::Allow,
             ),
             (
-                "autónomo deja ejecutar",
+                "autónomo ejecutar",
                 Some(Mode::Autonomous),
                 Some(Risk::Exec),
                 Decision::Allow,
             ),
             (
-                "pedir deja leer",
+                "pedir leer",
                 Some(Mode::Ask),
                 Some(Risk::Read),
                 Decision::Allow,
             ),
             (
-                "pedir pregunta al escribir",
+                "pedir escribir",
                 Some(Mode::Ask),
                 Some(Risk::Write),
                 Decision::AskUser,
             ),
             (
-                "pedir pregunta al ejecutar",
+                "pedir ejecutar",
                 Some(Mode::Ask),
                 Some(Risk::Exec),
                 Decision::AskUser,
             ),
             (
-                "solo lectura deja leer",
+                "lectura leer",
                 Some(Mode::ReadOnly),
                 Some(Risk::Read),
                 Decision::Allow,
             ),
             (
-                "solo lectura niega escribir",
+                "lectura escribir",
                 Some(Mode::ReadOnly),
                 Some(Risk::Write),
                 Decision::Deny,
             ),
             (
-                "solo lectura niega ejecutar",
+                "lectura ejecutar",
                 Some(Mode::ReadOnly),
                 Some(Risk::Exec),
                 Decision::Deny,
             ),
-            (
-                "modo vacío niega todo",
-                None,
-                Some(Risk::Read),
-                Decision::Deny,
-            ),
-            (
-                "riesgo vacío se niega en autónomo",
-                Some(Mode::Autonomous),
-                None,
-                Decision::Deny,
-            ),
+            ("modo vacío", None, Some(Risk::Read), Decision::Deny),
+            ("riesgo vacío", Some(Mode::Autonomous), None, Decision::Deny),
         ];
 
         for (nombre, modo, riesgo, querido) in casos {
@@ -183,20 +173,33 @@ mod tests {
         }
     }
 
-    /// Los strings son parte del contrato.
+    /// Los strings son parte del contrato y el parseo es su inverso.
     #[test]
     fn strings_del_contrato() {
-        assert_eq!(Risk::Read.as_str(), "read");
-        assert_eq!(Risk::Write.as_str(), "write");
-        assert_eq!(Risk::Exec.as_str(), "exec");
-        assert_eq!(Mode::Autonomous.as_str(), "autonomous");
-        assert_eq!(Mode::Ask.as_str(), "ask");
-        assert_eq!(Mode::ReadOnly.as_str(), "readonly");
-        assert_eq!(Decision::Allow.as_str(), "allow");
-        assert_eq!(Decision::AskUser.as_str(), "ask_user");
-        assert_eq!(Decision::Deny.as_str(), "deny");
-        assert_eq!(Mode::parse("ask"), Some(Mode::Ask));
+        for (texto, valor) in [
+            ("read", Risk::Read),
+            ("write", Risk::Write),
+            ("exec", Risk::Exec),
+        ] {
+            assert_eq!(valor.as_str(), texto);
+            assert_eq!(Risk::parse(texto), Some(valor));
+        }
+        for (texto, valor) in [
+            ("autonomous", Mode::Autonomous),
+            ("ask", Mode::Ask),
+            ("readonly", Mode::ReadOnly),
+        ] {
+            assert_eq!(valor.as_str(), texto);
+            assert_eq!(Mode::parse(texto), Some(valor));
+        }
+        for (texto, valor) in [
+            ("allow", Decision::Allow),
+            ("ask_user", Decision::AskUser),
+            ("deny", Decision::Deny),
+        ] {
+            assert_eq!(valor.as_str(), texto);
+        }
         assert_eq!(Mode::parse(""), None);
-        assert_eq!(Risk::parse("exec"), Some(Risk::Exec));
+        assert_eq!(Risk::parse("desconocido"), None);
     }
 }

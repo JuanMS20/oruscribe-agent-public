@@ -1,6 +1,6 @@
 import { T } from "../i18n.js";
 import { $, esc, md, toast } from "../dom.js";
-import { api, LONG_ACTION_TIMEOUT_MS } from "../api.js";
+import { api, pickFolderPath } from "../api.js";
 import { S } from "../state.js";
 import { refreshAll } from "../carga.js";
 import { emptyState } from "../ui.js";
@@ -55,11 +55,11 @@ export function renderCapture() {
 
 export async function pickCaptureFolder() {
   try {
-    const r = await api("/api/agent/pick-folder", { method: "POST", timeout: LONG_ACTION_TIMEOUT_MS });
-    if (!r.path) return;
-    S.capture.folder = r.path;
+    const path = await pickFolderPath();
+    if (!path) return;
+    S.capture.folder = path;
     const el = $("#cap-folder");
-    if (el) el.value = r.path;
+    if (el) el.value = path;
   } catch (err) {
     toast(err.message);
   }

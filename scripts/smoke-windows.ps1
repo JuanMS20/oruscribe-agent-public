@@ -54,6 +54,16 @@ try {
     if ($codigo -eq 0 -and $ventana -eq [IntPtr]::Zero) { Fallar "no apareció la ventana '$titulo' en $EsperaSegundos s" }
 
     if ($codigo -eq 0) {
+        $r = New-Object Win32Humo+RECT
+        [void][Win32Humo]::GetWindowRect($ventana, [ref]$r)
+        $anchoInicial = $r.Right - $r.Left
+        $altoInicial = $r.Bottom - $r.Top
+        if ($anchoInicial -lt 500 -or $altoInicial -lt 300) {
+            Fallar "la app mostró un diálogo de ${anchoInicial}x${altoInicial} en vez de la ventana principal (¿otra copia abierta en la bandeja?)"
+        }
+    }
+
+    if ($codigo -eq 0) {
         $webview = $null
         while ((Get-Date) -lt $limite) {
             $webview = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id) AND Name='msedgewebview2.exe'" |

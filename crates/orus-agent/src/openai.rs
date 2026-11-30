@@ -670,81 +670,67 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axum::body::to_bytes;
     use axum::extract::Request;
-    use axum::http::{StatusCode, header};
-    use axum::response::{IntoResponse, Response};
-    use serde_json::{Value, json};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use serde_json::Value;
 
     use super::*;
+    use crate::tests_soporte::{
+        Contrato, cabecera, cabecera_json, cabecera_stream, cerrar_stream, con_json, cuerpo_json,
+        escribir_chunk, leer_peticion, peticion, servidor, servidor_crudo,
+    };
 
     const RESPUESTA_SIMPLE: &str = r#"{"choices":[{"message":{"role":"assistant","content":"hola"}}],"usage":{"prompt_tokens":11,"completion_tokens":5}}"#;
-
-    /// Servidor loopback con un handler para cualquier ruta.
-    async fn servidor<H, Fut>(handler: H) -> String
-    where
-        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Response> + Send + 'static,
-    {
-        let app = axum::Router::new().fallback(handler);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    fn con_json(status: u16, cuerpo: &str) -> Response {
-        (
-            StatusCode::from_u16(status).expect("código HTTP válido"),
-            [(header::CONTENT_TYPE, "application/json")],
-            cuerpo.to_owned(),
-        )
-            .into_response()
-    }
+    const CLAVE: &str = "sk-secreta";
 
     fn proveedor(base: &str) -> OpenAICompat {
-        OpenAICompat::new(base, "sk-test").expect("el cliente HTTP debe armarse")
+        OpenAICompat::new(base, CLAVE).expect("el cliente HTTP debe armarse")
     }
 
-    fn proveedor_con_clave(base: &str, clave: &str) -> OpenAICompat {
-        OpenAICompat::new(base, clave).expect("el cliente HTTP debe armarse")
-    }
-
-    fn proveedor_sin_espera(base: &str) -> OpenAICompat {
+    /// El mismo cliente sin espera real entre reintentos.
+    fn rapido(base: &str) -> Arc<dyn Provider> {
         let mut proveedor = proveedor(base);
         proveedor.retry_delay = Some(Box::new(|_| Duration::ZERO));
-        proveedor
+        Arc::new(proveedor)
     }
 
-    fn peticion() -> ChatRequest {
-        ChatRequest {
-            model: "m".to_owned(),
-            messages: vec![Message {
-                role: "user".to_owned(),
-                content: "hola".to_owned(),
-                ..Message::default()
-            }],
-            tools: Vec::new(),
-            on_delta: None,
-            max_output_tokens: 0,
+    fn contrato() -> Contrato {
+        Contrato {
+            nombre: "openai",
+            crear: rapido,
+            respuesta_ok: RESPUESTA_SIMPLE,
+            clave: CLAVE,
+            marca_clave: "***",
         }
     }
 
     #[tokio::test]
-    async fn envia_cabecera_ruta_y_herramientas() {
-        struct Visto {
-            ruta: String,
-            consulta: String,
-            auth: String,
-            cuerpo: Value,
-        }
+    async fn rechaza_direcciones_inseguras() {
+        crate::tests_soporte::rechaza_direccion_insegura(&contrato()).await;
+    }
 
-        let visto = Arc::new(Mutex::new(None::<Visto>));
+    #[tokio::test]
+    async fn reintenta_solo_lo_pasajero() {
+        crate::tests_soporte::clasifica_reintentos(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn no_sigue_redirecciones() {
+        crate::tests_soporte::no_sigue_redirecciones(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn redacta_la_clave_en_errores() {
+        crate::tests_soporte::redacta_la_clave(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn envia_cabecera_ruta_y_herramientas() {
+        let visto = Arc::new(Mutex::new((
+            String::new(),
+            String::new(),
+            String::new(),
+            Value::Null,
+        )));
         let servidor_url = servidor({
             let visto = Arc::clone(&visto);
             move |peticion: Request| {
@@ -752,23 +738,9 @@ mod tests {
                 async move {
                     let ruta = peticion.uri().path().to_owned();
                     let consulta = peticion.uri().query().unwrap_or("").to_owned();
-                    let auth = peticion
-                        .headers()
-                        .get(header::AUTHORIZATION)
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    let cuerpo =
-                        serde_json::from_slice(&bytes).expect("el pedido debe ser JSON válido");
-                    *visto.lock().expect("estado compartido") = Some(Visto {
-                        ruta,
-                        consulta,
-                        auth,
-                        cuerpo,
-                    });
+                    let auth = cabecera(peticion.headers(), "authorization");
+                    let cuerpo = cuerpo_json(peticion).await;
+                    *visto.lock().expect("estado compartido") = (ruta, consulta, auth, cuerpo);
                     con_json(200, RESPUESTA_SIMPLE)
                 }
             }
@@ -776,7 +748,7 @@ mod tests {
         .await;
 
         let esquema = json!({"type": "object", "properties": {"ruta": {"type": "string"}}});
-        let respuesta = proveedor(&format!("{servidor_url}/v1/"))
+        let respuesta = proveedor(&format!("{servidor_url}/v1?clave=1#seccion"))
             .chat(ChatRequest {
                 model: "modelo-x".to_owned(),
                 messages: vec![Message {
@@ -802,19 +774,18 @@ mod tests {
             .await
             .expect("Chat debe responder");
 
-        let visto = visto
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
-        assert_eq!(visto.ruta, "/v1/chat/completions");
-        assert_eq!(visto.consulta, "");
-        assert_eq!(visto.auth, "Bearer sk-test");
-        assert_eq!(visto.cuerpo["model"], "modelo-x");
-        assert_eq!(visto.cuerpo["max_completion_tokens"], 321);
-        assert!(visto.cuerpo.get("max_tokens").is_none());
-        assert_eq!(visto.cuerpo["tool_choice"], "auto");
-        let herramientas = visto.cuerpo["tools"].as_array().expect("tools");
+        let (ruta, consulta, auth, cuerpo) = visto.lock().expect("estado compartido").clone();
+        assert_eq!(ruta, "/v1/chat/completions");
+        assert_eq!(
+            consulta, "",
+            "la consulta y el fragmento no son parte de la ruta"
+        );
+        assert_eq!(auth, format!("Bearer {CLAVE}"));
+        assert_eq!(cuerpo["model"], "modelo-x");
+        assert_eq!(cuerpo["max_completion_tokens"], 321);
+        assert!(cuerpo.get("max_tokens").is_none());
+        assert_eq!(cuerpo["tool_choice"], "auto");
+        let herramientas = cuerpo["tools"].as_array().expect("tools");
         assert_eq!(herramientas.len(), 2);
         assert_eq!(herramientas[0]["type"], "function");
         assert_eq!(herramientas[0]["function"]["name"], "leer");
@@ -855,37 +826,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_muestra_la_clave_en_errores() {
-        const CLAVE: &str = "sk-secreta";
-        let cuerpo = format!("la clave {CLAVE} no sirve {}", "Z".repeat(1000));
-        let servidor_url = servidor(move |_peticion: Request| {
-            let cuerpo = cuerpo.clone();
-            async move { con_json(401, &cuerpo) }
-        })
-        .await;
-
-        let error = proveedor_con_clave(&servidor_url, CLAVE)
-            .chat(peticion())
-            .await
-            .expect_err("un 401 debe fallar");
-        let mensaje = error.to_string();
-        assert!(
-            !mensaje.contains(CLAVE),
-            "el error muestra la clave: {mensaje}"
-        );
-        assert!(
-            mensaje.contains("***"),
-            "falta la clave cambiada por ***: {mensaje}"
-        );
-        assert!(mensaje.contains("401"), "falta el código 401: {mensaje}");
-        let zetas = mensaje.matches('Z').count();
-        assert!(
-            zetas > 0 && zetas <= MAX_CUERPO_ERR,
-            "el cuerpo tiene {zetas} caracteres, quería entre 1 y {MAX_CUERPO_ERR}"
-        );
-    }
-
-    #[tokio::test]
     async fn asigna_id_a_llamadas_sin_id() {
         const RESPUESTA: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
             {"id":"","type":"function","function":{"name":"hora","arguments":"{}"}},
@@ -910,12 +850,11 @@ mod tests {
 
     #[tokio::test]
     async fn muestra_el_error_del_proveedor_con_respuesta_200() {
-        const CLAVE: &str = "sk-secreta";
         const RESPUESTA: &str =
             r#"{"error":{"message":"la clave sk-secreta no tiene saldo","code":402}}"#;
         let servidor_url = servidor(|_peticion: Request| async { con_json(200, RESPUESTA) }).await;
 
-        let error = proveedor_con_clave(&servidor_url, CLAVE)
+        let error = proveedor(&servidor_url)
             .chat(peticion())
             .await
             .expect_err("un 200 con error y sin choices debe fallar");
@@ -934,126 +873,47 @@ mod tests {
         );
     }
 
+    /// Un 200 con mensaje vacío y sin tool_calls no es una respuesta: el
+    /// turno no puede cerrarse en blanco (issue #93).
     #[tokio::test]
-    async fn ignora_consulta_y_fragmento_de_la_base() {
-        let visto = Arc::new(Mutex::new((String::new(), String::new())));
-        let servidor_url = servidor({
-            let visto = Arc::clone(&visto);
-            move |peticion: Request| {
-                let visto = Arc::clone(&visto);
-                async move {
-                    let ruta = peticion.uri().path().to_owned();
-                    let consulta = peticion.uri().query().unwrap_or("").to_owned();
-                    *visto.lock().expect("estado compartido") = (ruta, consulta);
-                    con_json(200, RESPUESTA_SIMPLE)
-                }
-            }
-        })
-        .await;
-
-        proveedor(&format!("{servidor_url}/v1?clave=1#seccion"))
-            .chat(peticion())
-            .await
-            .expect("Chat debe responder");
-
-        let visto = visto.lock().expect("estado compartido");
-        assert_eq!(visto.0, "/v1/chat/completions");
-        assert_eq!(visto.1, "");
-    }
-
-    #[tokio::test]
-    async fn rechaza_direccion_insegura() {
-        let llamadas = Arc::new(AtomicUsize::new(0));
-        let servidor_url = servidor({
-            let llamadas = Arc::clone(&llamadas);
-            move |_peticion: Request| {
-                let llamadas = Arc::clone(&llamadas);
-                async move {
-                    llamadas.fetch_add(1, Ordering::SeqCst);
-                    con_json(200, RESPUESTA_SIMPLE)
-                }
-            }
-        })
-        .await;
-        let host = servidor_url
-            .strip_prefix("http://")
-            .expect("el servidor de prueba usa http");
-
-        let casos = [
-            ("http://ejemplo.com".to_owned(), "debe usar https"),
-            (format!("http://user:pass@{host}"), "usuario ni contraseña"),
-            (String::new(), "no es válida"),
-            ("ftp://x.com".to_owned(), "debe usar https"),
-        ];
-        for (base, esperado) in casos {
-            let error = proveedor(&base)
+    async fn rechaza_un_200_vacio() {
+        for cuerpo in [
+            r#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#,
+            r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#,
+        ] {
+            let servidor_url =
+                servidor(move |_peticion: Request| async move { con_json(200, cuerpo) }).await;
+            let error = proveedor(&servidor_url)
                 .chat(peticion())
                 .await
-                .expect_err("la dirección insegura debe rechazarse");
+                .expect_err("un 200 vacío debe fallar");
             assert!(
-                error.to_string().contains(esperado),
-                "base {base:?}: {error}"
+                error.to_string().contains("no devolvió ninguna respuesta"),
+                "err = {error}"
             );
         }
-        assert_eq!(
-            llamadas.load(Ordering::SeqCst),
-            0,
-            "no debía contactar al proveedor"
-        );
     }
 
     #[tokio::test]
-    async fn acepta_http_en_loopback() {
-        let servidor_url =
-            servidor(|_peticion: Request| async { con_json(200, RESPUESTA_SIMPLE) }).await;
-
-        let respuesta = proveedor(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect("http en 127.0.0.1 debía pasar");
-        assert_eq!(respuesta.message.content, "hola");
-    }
-
-    #[tokio::test]
-    async fn no_sigue_redirecciones() {
-        let destino_llamadas = Arc::new(AtomicUsize::new(0));
-        let destino = servidor({
-            let destino_llamadas = Arc::clone(&destino_llamadas);
-            move |_peticion: Request| {
-                let destino_llamadas = Arc::clone(&destino_llamadas);
-                async move {
-                    destino_llamadas.fetch_add(1, Ordering::SeqCst);
-                    con_json(200, RESPUESTA_SIMPLE)
-                }
-            }
-        })
-        .await;
-        let origen = servidor(move |_peticion: Request| {
-            let destino = destino.clone();
-            async move {
-                let mut respuesta = con_json(200, "");
-                *respuesta.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-                respuesta.headers_mut().insert(
-                    header::LOCATION,
-                    format!("{destino}/v1/chat/completions")
-                        .parse()
-                        .expect("Location válido"),
-                );
-                respuesta
-            }
+    async fn no_presenta_como_completa_una_respuesta_cortada() {
+        let servidor_url = servidor(|_peticion: Request| async {
+            con_json(
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"a medias"},"finish_reason":"length"}]}"#,
+            )
         })
         .await;
 
-        let error = proveedor(&origen)
+        let error = proveedor(&servidor_url)
             .chat(peticion())
             .await
-            .expect_err("el proveedor redirigió y el cliente no debía seguir");
-        assert_eq!(error.status, 307);
-        assert_eq!(
-            destino_llamadas.load(Ordering::SeqCst),
-            0,
-            "la petición con la clave llegó al destino de la redirección"
-        );
+            .expect_err("una respuesta cortada no es completa");
+        assert_eq!(error.to_string(), error_respuesta_cortada());
+        let parcial = error
+            .partial
+            .as_deref()
+            .expect("la respuesta parcial viaja en el error");
+        assert_eq!(parcial.message.content, "a medias");
     }
 
     #[tokio::test]
@@ -1078,125 +938,41 @@ mod tests {
         );
     }
 
+    /// Un corte de la conexión vale reintentarlo: la persona no llegó a ver
+    /// nada de la respuesta.
     #[tokio::test]
-    async fn reintenta_429_y_5xx() {
+    async fn reintenta_un_fallo_de_red() {
         let llamadas = Arc::new(AtomicUsize::new(0));
-        let servidor_url = servidor({
+        let maximo = MAX_INTENTOS as usize;
+        let servidor_url = servidor_crudo({
             let llamadas = Arc::clone(&llamadas);
-            move |_peticion: Request| {
+            move |mut socket| {
                 let llamadas = Arc::clone(&llamadas);
                 async move {
-                    match llamadas.fetch_add(1, Ordering::SeqCst) {
-                        0 => con_json(429, r#"{"error":{"message":"espera"}}"#),
-                        1 => con_json(502, r#"{"error":{"message":"caído"}}"#),
-                        _ => con_json(200, RESPUESTA_SIMPLE),
+                    let numero = llamadas.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Las dos primeras conexiones aceptan y cierran sin
+                    // responder; la tercera contesta.
+                    if numero == maximo {
+                        leer_peticion(&mut socket).await;
+                        cabecera_json(&mut socket, RESPUESTA_SIMPLE).await;
                     }
                 }
             }
         })
         .await;
 
-        let respuesta = proveedor_sin_espera(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect("el tercer intento responde");
-        assert_eq!(respuesta.message.content, "hola");
-        assert_eq!(llamadas.load(Ordering::SeqCst), 3);
-    }
-
-    /// Un corte de la conexión vale reintentarlo: la persona no llegó a ver
-    /// nada de la respuesta.
-    #[tokio::test]
-    async fn reintenta_un_fallo_de_red() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let llamadas = Arc::new(AtomicUsize::new(0));
-        let maximo = MAX_INTENTOS as usize;
-        let tarea = tokio::spawn({
-            let llamadas = Arc::clone(&llamadas);
-            async move {
-                loop {
-                    let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-                    let numero = llamadas.fetch_add(1, Ordering::SeqCst) + 1;
-                    // Las dos primeras conexiones aceptan y cierran sin
-                    // responder; la tercera contesta.
-                    if numero < maximo {
-                        drop(socket);
-                        continue;
-                    }
-                    let mut buffer = [0u8; 4096];
-                    let _ = socket.read(&mut buffer).await;
-                    let respuesta = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        RESPUESTA_SIMPLE.len(),
-                        RESPUESTA_SIMPLE
-                    );
-                    let _ = socket.write_all(respuesta.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                }
-            }
-        });
-
-        let respuesta = proveedor_sin_espera(&format!("http://{addr}"))
+        let respuesta = rapido(&servidor_url)
             .chat(peticion())
             .await
             .expect("el tercer intento responde");
         assert_eq!(respuesta.message.content, "hola");
         assert_eq!(llamadas.load(Ordering::SeqCst), maximo);
-        tarea.abort();
     }
 
-    #[tokio::test]
-    async fn no_reintenta_un_error_que_no_es_pasajero() {
-        let llamadas = Arc::new(AtomicUsize::new(0));
-        let servidor_url = servidor({
-            let llamadas = Arc::clone(&llamadas);
-            move |_peticion: Request| {
-                let llamadas = Arc::clone(&llamadas);
-                async move {
-                    llamadas.fetch_add(1, Ordering::SeqCst);
-                    con_json(401, "")
-                }
-            }
-        })
-        .await;
-
-        proveedor_sin_espera(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect_err("un 401 no se reintenta");
-        assert_eq!(llamadas.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn no_presenta_como_completa_una_respuesta_cortada() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            con_json(
-                200,
-                r#"{"choices":[{"message":{"role":"assistant","content":"a medias"},"finish_reason":"length"}]}"#,
-            )
-        })
-        .await;
-
-        let error = proveedor(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect_err("una respuesta cortada no es completa");
-        assert_eq!(
-            error.to_string(),
-            "la respuesta se cortó por el límite de tokens del proveedor; pide una respuesta más corta o continúa en otro mensaje"
-        );
-        let parcial = error
-            .partial
-            .as_deref()
-            .expect("la respuesta parcial viaja en el error");
-        assert_eq!(parcial.message.content, "a medias");
-    }
-
+    /// Con imágenes el contenido viaja como partes, con el texto primero; sin
+    /// imágenes sigue siendo una cadena.
     #[test]
-    fn manda_la_imagen_como_parte() {
+    fn convierte_imagenes_y_texto() {
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lU7c5wAAAABJRU5ErkJggg==";
         let mensajes = convertir_mensajes(&[Message {
             role: "user".to_owned(),
@@ -1208,7 +984,6 @@ mod tests {
             }]),
             ..Message::default()
         }]);
-
         let OaiContent::Partes(partes) = &mensajes[0].content else {
             panic!("quería texto e imagen");
         };
@@ -1223,16 +998,13 @@ mod tests {
             .url;
         assert!(url.starts_with("data:image/png;base64,"));
         assert!(url.ends_with(PNG));
-    }
 
-    #[test]
-    fn sin_imagen_sigue_mandando_texto() {
-        let mensajes = convertir_mensajes(&[Message {
+        let sin_imagen = convertir_mensajes(&[Message {
             role: "user".to_owned(),
             content: "hola".to_owned(),
             ..Message::default()
         }]);
-        let OaiContent::Texto(texto) = &mensajes[0].content else {
+        let OaiContent::Texto(texto) = &sin_imagen[0].content else {
             panic!("sin imágenes el contenido es una cadena");
         };
         assert_eq!(texto, "hola");
@@ -1275,74 +1047,15 @@ mod tests {
         assert!(resultado.get("tool_calls").is_none());
     }
 
-    /// Un 200 con mensaje vacío y sin tool_calls no es una respuesta: el
-    /// turno no puede cerrarse en blanco (issue #93).
-    #[tokio::test]
-    async fn rechaza_un_200_vacio() {
-        for cuerpo in [
-            r#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#,
-            r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#,
-        ] {
-            let servidor_url =
-                servidor(move |_peticion: Request| async move { con_json(200, cuerpo) }).await;
-            let error = proveedor(&servidor_url)
-                .chat(peticion())
-                .await
-                .expect_err("un 200 vacío debe fallar");
-            assert!(
-                error.to_string().contains("no devolvió ninguna respuesta"),
-                "err = {error}"
-            );
-        }
-    }
-
-    async fn escribir_chunk(socket: &mut tokio::net::TcpStream, datos: &[u8]) {
-        socket
-            .write_all(format!("{:x}\r\n", datos.len()).as_bytes())
-            .await
-            .expect("tamaño del trozo");
-        socket.write_all(datos).await.expect("datos del trozo");
-        socket.write_all(b"\r\n").await.expect("fin del trozo");
-        socket.flush().await.expect("enviar el trozo");
-    }
-
-    async fn aceptar_hasta_el_plazo(
-        listener: tokio::net::TcpListener,
-        cabecera: String,
-        cuerpo: &'static str,
-        llamadas: Arc<AtomicUsize>,
-    ) {
-        loop {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            llamadas.fetch_add(1, Ordering::SeqCst);
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let _ = socket.write_all(cabecera.as_bytes()).await;
-            let _ = socket.write_all(cuerpo.as_bytes()).await;
-            let _ = socket.shutdown().await;
-        }
-    }
-
     /// El plazo de 120 s del cliente es TOTAL y corta un stream sano que dura
     /// más. En streaming el plazo debe ser por lectura (issue #93): acá el
     /// cliente de prueba lleva un plazo total de 120 ms y el stream dura
     /// 250 ms; con read_timeout el stream llega entero.
     #[tokio::test]
     async fn el_stream_no_se_corta_con_el_plazo_total() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let tarea = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            let cabecera = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-            socket
-                .write_all(cabecera.as_bytes())
-                .await
-                .expect("cabecera");
+        let servidor_url = servidor_crudo(|mut socket| async move {
+            leer_peticion(&mut socket).await;
+            cabecera_stream(&mut socket).await;
             escribir_chunk(
                 &mut socket,
                 b"data: {\"choices\":[{\"delta\":{\"content\":\"uno\"}}]}\n\n",
@@ -1355,60 +1068,51 @@ mod tests {
             )
             .await;
             escribir_chunk(&mut socket, b"data: [DONE]\n\n").await;
-            socket
-                .write_all(b"0\r\n\r\n")
-                .await
-                .expect("fin del cuerpo");
-            socket.shutdown().await.expect("cerrar");
-        });
+            cerrar_stream(&mut socket).await;
+        })
+        .await;
 
         let cliente = OpenAICompat {
-            base_url: format!("http://{addr}"),
-            api_key: "sk-test".to_owned(),
+            base_url: servidor_url,
+            api_key: CLAVE.to_owned(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_millis(120))
                 .build()
                 .expect("cliente de prueba"),
             retry_delay: None,
         };
-        let visto = Arc::new(Mutex::new(Vec::new()));
-        let copia = Arc::clone(&visto);
         let respuesta = cliente
             .chat(ChatRequest {
-                on_delta: Some(Box::new(move |texto: &str| {
-                    copia.lock().expect("fragmentos").push(texto.to_owned());
-                })),
+                on_delta: Some(Box::new(|_texto: &str| {})),
                 ..peticion()
             })
             .await
             .expect("un stream sano no se corta por el plazo total");
         assert_eq!(respuesta.message.content, "uno dos");
-        tarea.await.expect("el servidor termina");
     }
 
     /// La respuesta completa (sin stream) conserva el plazo total del cliente:
     /// el cambio a read_timeout es solo para streaming (issue #93).
     #[tokio::test]
     async fn la_respuesta_completa_conserva_el_plazo_total() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let cabecera = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            RESPUESTA_SIMPLE.len()
-        );
         let llamadas = Arc::new(AtomicUsize::new(0));
-        let tarea = tokio::spawn(aceptar_hasta_el_plazo(
-            listener,
-            cabecera,
-            RESPUESTA_SIMPLE,
-            Arc::clone(&llamadas),
-        ));
+        let servidor_url = servidor_crudo({
+            let llamadas = Arc::clone(&llamadas);
+            move |mut socket| {
+                let llamadas = Arc::clone(&llamadas);
+                async move {
+                    llamadas.fetch_add(1, Ordering::SeqCst);
+                    leer_peticion(&mut socket).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    cabecera_json(&mut socket, RESPUESTA_SIMPLE).await;
+                }
+            }
+        })
+        .await;
 
         let cliente = OpenAICompat {
-            base_url: format!("http://{addr}"),
-            api_key: "sk-test".to_owned(),
+            base_url: servidor_url,
+            api_key: CLAVE.to_owned(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_millis(120))
                 .build()
@@ -1423,7 +1127,6 @@ mod tests {
             error.status, 0,
             "el plazo vencido es de transporte: {error}"
         );
-        tarea.abort();
         assert_eq!(
             llamadas.load(Ordering::SeqCst),
             1,

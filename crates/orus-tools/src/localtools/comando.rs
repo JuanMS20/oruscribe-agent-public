@@ -3,13 +3,11 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orus_agent::CancelToken;
-use serde::Deserialize;
-use serde_json::Value;
 
 #[cfg(windows)]
 use std::mem::size_of;
@@ -23,7 +21,6 @@ use windows_sys::Win32::System::Threading::{
 #[cfg(windows)]
 use windows_sys::core::BOOL;
 
-use super::lectura::{leer_args, texto_o_vacio};
 use super::proceso::{attach_tree, kill_tree, prepare_process};
 use super::{Error, Set};
 
@@ -53,81 +50,8 @@ pub(super) fn comprobar_lista(set: &Set, programa: &str, cwd: &Path) -> Result<(
 /// Tope de salida.
 const MAX_SALIDA: usize = 64 << 10;
 
-#[derive(Default, Deserialize)]
-struct ArgsComando {
-    #[serde(default, deserialize_with = "texto_o_vacio")]
-    program: String,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "texto_o_vacio")]
-    cwd: String,
-}
-
-pub(super) fn run_command(set: &Set, args: Value, cancel: &CancelToken) -> Result<String, Error> {
-    run_command_con(set, args, cancel, || {})
-}
-
-/// La misma ejecución con un gancho entre el spawn y el Job Object, como el
-/// `Chmod` de `escritura.rs`: las pruebas simulan un nieto creado en esa
-/// ventana sin depender de una carrera de milisegundos.
-fn run_command_con(
-    set: &Set,
-    args: Value,
-    cancel: &CancelToken,
-    tras_spawn: impl FnOnce(),
-) -> Result<String, Error> {
-    let args: ArgsComando = leer_args(args)?;
-    // El cwd se valida antes que el programa: un programa relativo con
-    // separadores se resuelve contra este cwd, no contra el de la app (#94).
-    let cwd = if args.cwd.trim().is_empty() {
-        set.roots[0].clone()
-    } else {
-        set.resolve(&args.cwd)?
-    };
-    if !std::fs::metadata(&cwd).is_ok_and(|info| info.is_dir()) {
-        return Err(Error::CwdNoCarpeta);
-    }
-    let exe = allowed_program(set, &args.program, &cwd)?;
-
-    let mut cmd = Command::new(&exe);
-    if let Some(args) = args.args {
-        cmd.args(args);
-    }
-    cmd.current_dir(&cwd);
-    // El contrato deja Stdin en nil: el hijo lee del dispositivo nulo.
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    // Ni la clave del proveedor ni la carpeta de datos de la app llegan al
-    // comando.
-    cmd.env_clear();
-    #[cfg(windows)]
-    {
-        let sistema = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        let temporal = std::env::temp_dir();
-        aplicar_entorno(
-            &mut cmd,
-            &entorno_windows(&sistema, &temporal.to_string_lossy()),
-        );
-    }
-    #[cfg(unix)]
-    // El guion bajo apaga el aviso de variable no leída: el guard debe vivir
-    // hasta el final del scope para que el HOME temporal se borre al salir.
-    let _home = {
-        let home = HomeTemporal::crear()?;
-        aplicar_entorno(&mut cmd, &entorno_unix(&home.ruta.to_string_lossy()));
-        home
-    };
-
-    // En Windows el proceso se crea suspendido para asignarlo al Job Object
-    // antes de que corra su primera instrucción: un nieto creado en la
-    // ventana spawn→attach quedaría fuera del job y sobreviviría al timeout
-    // y al cierre (#94). En Unix el grupo ya lo fija prepare_process.
-    ejecutar(&mut cmd, set.timeout, cancel, tras_spawn)
-}
-
-/// El cuerpo común de `run_command` y de `bash`: arranca un `Command` ya
-/// configurado con árbol de procesos, tope de salida, timeout y cancelación.
+/// El cuerpo común de las herramientas: arranca un `Command` ya configurado
+/// con árbol de procesos, tope de salida, timeout y cancelación.
 /// `tras_spawn` corre entre el arranque y la asignación al árbol; las pruebas
 /// lo usan para simular un nieto creado en esa ventana.
 pub(super) fn ejecutar(
@@ -337,21 +261,9 @@ pub(super) fn aplicar_entorno(cmd: &mut Command, entorno: &[String]) {
     }
 }
 
-/// Un nombre de la lista se busca en el.
-/// PATH del sistema; una ruta se canonicaliza y se compara sin mayúsculas con
-/// las rutas permitidas. Un programa relativo se resuelve contra el `cwd`
-/// pedido, no contra el CWD de la app (#94).
-fn allowed_program(set: &Set, programa: &str, cwd: &Path) -> Result<PathBuf, Error> {
-    let programa = programa.trim();
-    comprobar_lista(set, programa, cwd)?;
-    if programa.contains(['/', '\\']) {
-        return super::canon::canon(&cwd.join(programa)).map_err(Error::ProgramaNoExiste);
-    }
-    buscar_en_path(programa).ok_or_else(|| no_encontrado(programa))
-}
-
 /// `exec.LookPath`: recorre el PATH de la app (el del sistema), no el entorno
-/// limpio que recibe el hijo.
+/// limpio que recibe el hijo. Solo lo usa el descubrimiento de Git Bash.
+#[cfg(windows)]
 pub(super) fn buscar_en_path(nombre: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).find_map(|carpeta| probar_en(&carpeta, nombre))
@@ -377,28 +289,6 @@ fn probar_en(carpeta: &Path, nombre: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-#[cfg(unix)]
-fn probar_en(carpeta: &Path, nombre: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let candidato = carpeta.join(nombre);
-    let info = candidato.metadata().ok()?;
-    if info.is_file() && info.permissions().mode() & 0o111 != 0 {
-        Some(candidato)
-    } else {
-        None
-    }
-}
-
-/// Texto de `exec.LookPath` cuando el nombre está en la lista pero no en el
-/// PATH.
-fn no_encontrado(nombre: &str) -> Error {
-    #[cfg(windows)]
-    let variable = "%PATH%";
-    #[cfg(unix)]
-    let variable = "$PATH";
-    Error::ProgramaNoEncontrado(nombre.to_owned(), variable)
 }
 
 pub(super) fn reenviar_variables(
@@ -616,32 +506,15 @@ pub(super) const NOMBRE_AYUDANTE: &str = "localtools::comando::tests::ayudante_p
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::io::Write;
-    use std::path::Path;
-    use std::time::{Duration, Instant};
+    #[cfg(windows)]
+    use std::process::Stdio;
+    use std::time::Duration;
+    #[cfg(windows)]
+    use std::time::Instant;
 
-    use serde_json::json;
-
-    use super::super::{Config, Set};
     use super::*;
 
-    fn conjunto(raiz: &Path, timeout: Duration) -> Arc<Set> {
-        Arc::new(
-            Set::new(Config {
-                folders: vec![raiz.to_string_lossy().into_owned()],
-                read_folders: Vec::new(),
-                programs: vec![
-                    std::env::current_exe()
-                        .expect("exe de pruebas")
-                        .to_string_lossy()
-                        .into_owned(),
-                ],
-                timeout,
-                journal: None,
-            })
-            .expect("Set con una carpeta temporal"),
-        )
-    }
-
+    #[cfg(windows)]
     fn args_ayudante(modo: &str, extra: &[String]) -> Vec<String> {
         let mut args = vec![
             "--exact".to_owned(),
@@ -654,67 +527,6 @@ mod tests {
         args
     }
 
-    fn correr(
-        set: &Arc<Set>,
-        programa: &str,
-        args: Vec<String>,
-        cwd: &Path,
-    ) -> Result<String, String> {
-        run_command(
-            set,
-            json!({
-                "program": programa,
-                "args": args,
-                "cwd": cwd.to_string_lossy(),
-            }),
-            &CancelToken::new(),
-        )
-        .map_err(|error| error.to_string())
-    }
-
-    #[test]
-    fn command_does_not_inherit_app_env() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let set = conjunto(raiz.path(), Duration::from_secs(10));
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        temp_env::with_var("ORUSCRIBE_TEST_SECRET", Some("sk-no-debe-salir"), || {
-            let salida = correr(
-                &set,
-                &exe.to_string_lossy(),
-                args_ayudante("env", &[]),
-                raiz.path(),
-            )
-            .expect("correr");
-            assert!(
-                !salida.contains("sk-no-debe-salir"),
-                "el comando vio la variable de la app: {salida}"
-            );
-            assert!(
-                salida.contains("SECRETO="),
-                "el comando no corrió: {salida}"
-            );
-        });
-    }
-
-    #[test]
-    fn command_does_not_interpret_shell() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let set = conjunto(raiz.path(), Duration::from_secs(10));
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let literal = "hola & echo INYECTADO";
-        let salida = correr(
-            &set,
-            &exe.to_string_lossy(),
-            args_ayudante("echo", &[format!("arg={literal}")]),
-            raiz.path(),
-        )
-        .expect("correr");
-        assert!(
-            salida.contains(&format!("ARG={literal}")),
-            "el argumento no llegó literal: {salida}"
-        );
-    }
-
     #[test]
     fn ejecucion_no_plega_mayusculas_y_no_reanuda_sin_arbol() {
         #[cfg(not(windows))]
@@ -724,11 +536,11 @@ mod tests {
             let distinto = base.path().join("TOOL");
             std::fs::write(&permitido, b"x").expect("tool");
             std::fs::write(&distinto, b"y").expect("TOOL");
-            let set = Set::new(Config {
+            let set = Set::new(crate::localtools::Config {
                 programs: vec![permitido.to_string_lossy().into_owned()],
-                ..Config {
+                ..crate::localtools::Config {
                     folders: vec![base.path().to_string_lossy().into_owned()],
-                    ..Config::default()
+                    ..crate::localtools::Config::default()
                 }
             })
             .expect("Set con la ruta permitida");
@@ -778,75 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn command_rejects_unlisted_program() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let set = conjunto(raiz.path(), Duration::from_secs(10));
-        let error = correr(
-            &set,
-            "programa-que-no-esta-permitido",
-            Vec::new(),
-            raiz.path(),
-        )
-        .expect_err("un programa fuera de la lista no corre");
-        assert_eq!(error, "ese programa no está en la lista permitida");
-    }
-
-    #[test]
-    fn command_rejects_outside_cwd() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let fuera = tempfile::tempdir().expect("fuera");
-        let set = conjunto(raiz.path(), Duration::from_secs(10));
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let error = correr(
-            &set,
-            &exe.to_string_lossy(),
-            args_ayudante("env", &[]),
-            fuera.path(),
-        )
-        .expect_err("una carpeta fuera de la raíz no corre");
-        assert_eq!(error, "la ruta queda fuera de las carpetas permitidas");
-
-        let archivo = raiz.path().join("archivo.txt");
-        std::fs::write(&archivo, "x").expect("archivo");
-        let error = correr(
-            &set,
-            &exe.to_string_lossy(),
-            args_ayudante("env", &[]),
-            &archivo,
-        )
-        .expect_err("un archivo no es un directorio de trabajo");
-        assert_eq!(error, "el directorio de trabajo no es una carpeta");
-    }
-
-    #[test]
-    fn command_output_caps_at_64k() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let set = conjunto(raiz.path(), Duration::from_secs(30));
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let salida = correr(
-            &set,
-            &exe.to_string_lossy(),
-            args_ayudante("grande", &[]),
-            raiz.path(),
-        )
-        .expect("correr");
-        assert_eq!(
-            salida.len(),
-            MAX_SALIDA + "\n[recortado]\n".len(),
-            "la salida no quedó en 64 KiB"
-        );
-        assert!(
-            salida.contains("\n[recortado]\n"),
-            "falta la marca de recorte"
-        );
-        assert!(
-            salida.contains("FIN-DEL-ERROR"),
-            "el final de la salida se perdió: {}",
-            &salida[salida.len().saturating_sub(60)..]
-        );
-    }
-
-    #[test]
     fn env_unix_only_home_lang_path() {
         let entorno = entorno_unix("/x/h");
         assert!(entorno.contains(&"HOME=/x/h".to_owned()));
@@ -874,103 +617,6 @@ mod tests {
             .collect();
         nombres.sort();
         nombres
-    }
-
-    #[test]
-    fn hung_command_is_killed_with_children() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let marca = raiz.path().join("hijo-vivo");
-        let set = conjunto(raiz.path(), Duration::from_millis(300));
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let inicio = Instant::now();
-        let error = correr(
-            &set,
-            &exe.to_string_lossy(),
-            args_ayudante("family", &[format!("marker={}", marca.to_string_lossy())]),
-            raiz.path(),
-        )
-        .expect_err("un comando colgado termina con error");
-        assert!(
-            error.contains("el comando se pasó de 300ms y se cortó"),
-            "{error}"
-        );
-        assert!(
-            inicio.elapsed() < Duration::from_secs(3),
-            "tardó {:?} en cortar el comando",
-            inicio.elapsed()
-        );
-        std::thread::sleep(Duration::from_secs(4));
-        assert!(
-            !marca.exists(),
-            "el hijo del comando siguió vivo después de matar el árbol"
-        );
-    }
-
-    /// Issue #94: un nieto creado en la ventana spawn→Job Object tiene que
-    /// quedar dentro del árbol. El gancho espera la confirmación de que el
-    /// comando ya creó el nieto ANTES de asignar el job: sin crear el
-    /// proceso suspendido, ese nieto escapa del job y sobrevive al cierre.
-    #[cfg(windows)]
-    #[test]
-    fn nieto_de_la_ventana_spawn_muere_con_el_arbol() {
-        let raiz = tempfile::tempdir().expect("raiz");
-        let marca = raiz.path().join("nieto-vivo");
-        let confirmacion = raiz.path().join("nieto-vivo-confirmacion");
-        let set = conjunto(raiz.path(), Duration::from_secs(30));
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let programa = exe.to_string_lossy().into_owned();
-        let cwd = raiz.path().to_string_lossy().into_owned();
-        let args = args_ayudante("nieto-ya", &[format!("marker={}", marca.to_string_lossy())]);
-        let (aviso, espera) = std::sync::mpsc::channel();
-        let hilo = std::thread::spawn(move || {
-            let resultado = run_command_con(
-                &set,
-                json!({"program": programa, "args": args, "cwd": cwd}),
-                &CancelToken::new(),
-                || {
-                    // Deja que el comando cree el nieto antes de seguir:
-                    // hasta 2 s. Con el proceso suspendido la confirmación
-                    // no llega y se sigue tras el plazo.
-                    let inicio = Instant::now();
-                    while !confirmacion.exists() && inicio.elapsed() < Duration::from_secs(2) {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                },
-            )
-            .map_err(|error| error.to_string());
-            let _ = aviso.send(resultado);
-        });
-        let resultado = espera
-            .recv_timeout(Duration::from_secs(15))
-            .expect("la herramienta no volvió en 15 s");
-        hilo.join().expect("hilo del comando");
-        let salida = resultado.expect("el comando terminó bien");
-        assert!(salida.contains("padre-listo"), "{salida}");
-        std::thread::sleep(Duration::from_secs(4));
-        assert!(
-            !marca.exists(),
-            "el nieto creado antes del Job Object escapó del árbol y siguió vivo"
-        );
-    }
-
-    /// Issue #94: un programa relativo con separadores se resuelve contra el
-    /// cwd pedido, no contra el CWD de la app. La raíz es la carpeta del exe
-    /// de pruebas y el programa es su nombre con un `./` delante.
-    #[test]
-    fn programa_relativo_se_resuelve_contra_cwd() {
-        let exe = std::env::current_exe().expect("exe de pruebas");
-        let carpeta = exe.parent().expect("carpeta del exe");
-        let set = conjunto(carpeta, Duration::from_secs(10));
-        let nombre = exe.file_name().expect("nombre del exe").to_string_lossy();
-        let relativo = format!(".{}{nombre}", std::path::MAIN_SEPARATOR);
-        let salida = correr(
-            &set,
-            &relativo,
-            args_ayudante("echo", &["arg=hola".to_owned()]),
-            carpeta,
-        )
-        .expect("el programa relativo del cwd corre");
-        assert!(salida.contains("ARG=hola"), "{salida}");
     }
 
     /// Programa externo de los tests. Solo actúa cuando recibe `--` y un
@@ -1018,8 +664,7 @@ mod tests {
                 let _ = hijo.wait();
             }
             "marker" => {
-                std::thread::sleep(Duration::from_secs(3));
-                std::fs::write(&marca, "vivo").expect("marca");
+                super::super::espera::latir(std::path::Path::new(&marca), Duration::from_secs(20));
             }
             // Deja un nieto con la salida heredada y termina: el nieto sigue
             // con la tubería abierta, así que el lector no ve EOF.
@@ -1044,9 +689,7 @@ mod tests {
                 print!("padre-listo");
             }
             "nieto-vivo" => {
-                std::thread::sleep(Duration::from_secs(3));
-                std::fs::write(&marca, "vivo").expect("marca");
-                std::thread::sleep(Duration::from_secs(60));
+                super::super::espera::latir(std::path::Path::new(&marca), Duration::from_secs(60));
             }
             // Issue #94: crea el nieto apenas arranca, sin la pausa del modo
             // «nieto», y avisa con un archivo de confirmación para que el
@@ -1067,12 +710,10 @@ mod tests {
                 std::fs::write(format!("{marca}-confirmacion"), "listo").expect("confirmación");
                 print!("padre-listo");
             }
-            // Nieto de vida corta: escribe la marca a los 3 s y sale a los
-            // 5 s, para que la prueba no deje procesos vivos si escapa.
+            // Nieto de vida corta: late 5 s y sale, para que la prueba no deje
+            // procesos vivos si escapa.
             "nieto-corto" => {
-                std::thread::sleep(Duration::from_secs(3));
-                std::fs::write(&marca, "vivo").expect("marca");
-                std::thread::sleep(Duration::from_secs(2));
+                super::super::espera::latir(std::path::Path::new(&marca), Duration::from_secs(5));
             }
             _ => {}
         }

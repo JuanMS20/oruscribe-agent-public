@@ -88,12 +88,10 @@ pub fn adquirir(
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
 
-        // El contrato no puede convertir un nombre con NUL y deja arrancar; aquí se
-        // corta igual antes de llamar a Windows.
+        // Un nombre con NUL no es válido en Windows; arrancar con mutex nulo
+        // dejaría dos copias compitiendo por los datos.
         if nombre.contains('\0') {
-            return Ok(InstanciaUnica {
-                handle: ptr::null_mut(),
-            });
+            return Err(InstanciaOcupada);
         }
 
         let nombre: Vec<u16> = nombre.encode_utf16().chain(std::iter::once(0)).collect();
@@ -264,6 +262,17 @@ mod tests {
         let segunda = adquirir(&nombre, false, Duration::from_millis(10), REINTENTO);
         assert_eq!(segunda.err(), Some(InstanciaOcupada));
         drop(primera);
+    }
+
+    #[test]
+    fn nombre_con_nul_se_rechaza() {
+        let malo = "Local\\OruscribeTest\0nul";
+        let resultado = adquirir(malo, false, Duration::from_millis(10), REINTENTO);
+        assert_eq!(
+            resultado.err(),
+            Some(InstanciaOcupada),
+            "un nombre de mutex con NUL no puede arrancar sin candado"
+        );
     }
 
     // La primera copia entra, la

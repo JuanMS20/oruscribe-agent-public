@@ -353,57 +353,14 @@ struct DetalleError {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::body::to_bytes;
     use axum::extract::Request;
-    use axum::http::header;
-    use axum::response::{IntoResponse, Response};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::types::ChatRequest;
+    use crate::tests_soporte::{cuerpo_json, fragmentos, peticion_con_delta, servidor, sse};
 
-    /// Servidor loopback con un handler para cualquier ruta.
-    async fn servidor<H, Fut>(handler: H) -> String
-    where
-        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Response> + Send + 'static,
-    {
-        let app = axum::Router::new().fallback(handler);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    fn sse(cuerpo: impl Into<String>) -> Response {
-        ([(header::CONTENT_TYPE, "text/event-stream")], cuerpo.into()).into_response()
-    }
-
-    fn fragmentos() -> Arc<Mutex<Vec<String>>> {
-        Arc::new(Mutex::new(Vec::new()))
-    }
-
-    fn peticion_con_delta(fragmentos: Arc<Mutex<Vec<String>>>) -> ChatRequest {
-        ChatRequest {
-            model: "m".to_owned(),
-            messages: vec![Message {
-                role: "user".to_owned(),
-                content: "hola".to_owned(),
-                ..Message::default()
-            }],
-            tools: Vec::new(),
-            on_delta: Some(Box::new(move |texto: &str| {
-                fragmentos
-                    .lock()
-                    .expect("los fragmentos se comparten")
-                    .push(texto.to_owned());
-            })),
-            max_output_tokens: 0,
-        }
+    fn proveedor(base: &str) -> Anthropic {
+        Anthropic::new(base, "sk-ant-test").expect("el cliente HTTP debe armarse")
     }
 
     #[tokio::test]
@@ -442,17 +399,13 @@ event: message_stop
 data: {"type":"message_stop"}
 
 "#;
-        let cuerpo = Arc::new(Mutex::new(None::<Value>));
+        let cuerpo = Arc::new(Mutex::new(Value::Null));
         let servidor_url = servidor({
             let cuerpo = Arc::clone(&cuerpo);
             move |peticion: Request| {
                 let cuerpo = Arc::clone(&cuerpo);
                 async move {
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    *cuerpo.lock().expect("estado compartido") =
-                        Some(serde_json::from_slice(&bytes).expect("el pedido debe ser JSON"));
+                    *cuerpo.lock().expect("estado compartido") = cuerpo_json(peticion).await;
                     sse(STREAM)
                 }
             }
@@ -460,8 +413,7 @@ data: {"type":"message_stop"}
         .await;
         let visto = fragmentos();
 
-        let respuesta = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let respuesta = proveedor(&servidor_url)
             .chat(peticion_con_delta(Arc::clone(&visto)))
             .await
             .expect("Chat debe responder");
@@ -484,29 +436,43 @@ data: {"type":"message_stop"}
             (25, 15)
         );
 
-        let pedido = cuerpo
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
+        let pedido = cuerpo.lock().expect("estado compartido").clone();
         assert_eq!(pedido["stream"], json!(true));
     }
 
+    /// El corte sin `message_stop` (o con `[DONE]` y sin él) conserva la
+    /// parcial que la persona ya vio: viaja en el error para que el runner la
+    /// guarde (issue #93, #126).
     #[tokio::test]
-    async fn stream_cortado() {
-        const STREAM: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hola\"}}\n\n";
-        let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
-
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect_err("un stream sin message_stop no es una respuesta completa");
-
-        assert_eq!(
-            error.to_string(),
-            "la respuesta del proveedor se cortó a mitad"
-        );
+    async fn stream_cortado_conserva_la_parcial() {
+        for (nombre, stream, vista) in [
+            (
+                "sin message_stop",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a medias\"}}\n\n",
+                "a medias",
+            ),
+            (
+                "[DONE] sin message_stop",
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hola\"}}\n\ndata: [DONE]\n",
+                "hola",
+            ),
+        ] {
+            let servidor_url = servidor(move |_peticion: Request| async move { sse(stream) }).await;
+            let error = proveedor(&servidor_url)
+                .chat(peticion_con_delta(fragmentos()))
+                .await
+                .expect_err("un stream sin message_stop no es una respuesta completa");
+            assert_eq!(
+                error.to_string(),
+                "la respuesta del proveedor se cortó a mitad",
+                "{nombre}"
+            );
+            let parcial = error
+                .partial
+                .as_deref()
+                .expect("la parcial que la persona vio viaja en el error");
+            assert_eq!(parcial.message.content, vista, "{nombre}");
+        }
     }
 
     #[tokio::test]
@@ -514,8 +480,7 @@ data: {"type":"message_stop"}
         const STREAM: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hola\"}}\n\ndata: {\"type\":\"message_stop\"}\n\ndata: [DONE]\n\n";
         let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
 
-        let respuesta = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let respuesta = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect("Chat debe aceptar [DONE] al final");
@@ -528,15 +493,14 @@ data: {"type":"message_stop"}
         );
     }
 
-    /// Un corte por max_tokens no se presenta
-    /// como respuesta completa y la parcial viaja en el error (D24).
+    /// Un corte por max_tokens no se presenta como respuesta completa y la
+    /// parcial viaja en el error (D24).
     #[tokio::test]
     async fn avisa_cuando_la_respuesta_se_corta() {
         const STREAM: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a medias\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4096}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
         let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
 
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("un stream cortado por max_tokens no es completo");
@@ -551,28 +515,6 @@ data: {"type":"message_stop"}
             .expect("la respuesta parcial viaja en el error");
         assert_eq!(parcial.message.content, "a medias");
         assert_eq!(parcial.completion_tokens, 4096);
-    }
-
-    /// El corte sin message_stop conserva la parcial que la persona ya vio:
-    /// viaja en el error para que el runner la guarde (issue #93).
-    #[tokio::test]
-    async fn stream_cortado_conserva_la_parcial() {
-        const STREAM: &str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a medias\"}}\n\n";
-        let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect_err("un stream sin message_stop no es una respuesta completa");
-        assert_eq!(
-            error.to_string(),
-            "la respuesta del proveedor se cortó a mitad"
-        );
-        let parcial = error
-            .partial
-            .as_deref()
-            .expect("la parcial que la persona vio viaja en el error");
-        assert_eq!(parcial.message.content, "a medias");
     }
 
     /// El id de respaldo sale del `index` del bloque, no de su posición en el
@@ -594,8 +536,7 @@ data: {"type":"message_stop"}
 "#;
         let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
 
-        let respuesta = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let respuesta = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect("Chat debe responder");
@@ -606,37 +547,6 @@ data: {"type":"message_stop"}
             .expect("la respuesta trae llamadas");
         let ids: Vec<_> = llamadas.iter().map(|llamada| llamada.id.as_str()).collect();
         assert_eq!(ids, ["call_1", "call_3"]);
-    }
-
-    /// `[DONE]` sin `message_stop` es un corte: el texto visto viaja en el
-    /// error y no se presenta como respuesta completa (issue #126).
-    #[tokio::test]
-    async fn done_sin_message_stop_es_un_corte() {
-        const STREAM: &str = r#"data: {"type":"message_start","message":{"usage":{"input_tokens":3}}}
-
-data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}
-
-data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hola"}}
-
-data: [DONE]
-"#;
-        let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
-
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect_err("un [DONE] sin message_stop no es una respuesta completa");
-
-        assert_eq!(
-            error.to_string(),
-            "la respuesta del proveedor se cortó a mitad"
-        );
-        let parcial = error
-            .partial
-            .as_deref()
-            .expect("la parcial vista viaja en el error");
-        assert_eq!(parcial.message.content, "hola");
     }
 
     /// Un `message_stop` sin texto ni herramientas tampoco es una respuesta
@@ -650,8 +560,7 @@ data: {"type":"message_stop"}
 "#;
         let servidor_url = servidor(|_peticion: Request| async { sse(STREAM) }).await;
 
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("un stream sin contenido no es una respuesta");
@@ -673,8 +582,7 @@ data: {"type":"message_stop"}
 "#;
         let servidor_url = servidor(|_peticion: Request| async { sse(SIN_START) }).await;
         let visto = fragmentos();
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(Arc::clone(&visto)))
             .await
             .expect_err("un delta sin content_block_start es inválido");
@@ -696,8 +604,7 @@ data: {"type":"message_stop"}
 
 "#;
         let servidor_url = servidor(|_peticion: Request| async { sse(DELTA_INVALIDO) }).await;
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("un message_delta roto no puede presentarse como completo");
@@ -722,8 +629,7 @@ data: {"type":"message_stop"}
             sse(cuerpo)
         })
         .await;
-        let error = Anthropic::new(&servidor_url, "sk-ant-test")
-            .expect("el cliente HTTP debe armarse")
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("los bloques sin deltas también agotan el presupuesto");

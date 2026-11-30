@@ -74,73 +74,6 @@ pub trait Store {
     fn clear(&self) -> Result<(), Error>;
 }
 
-/// Plataforma sin llavero: Linux usa `keyring_linux` y Windows
-/// `keyring_windows`. Aquí solo se conserva la forma pública del crate.
-#[cfg(not(any(windows, target_os = "linux")))]
-const SIN_LLAVERO: &str = "el llavero solo está implementado en Windows y Linux";
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub struct KeyringStore;
-
-#[cfg(not(any(windows, target_os = "linux")))]
-impl Store for KeyringStore {
-    fn save(&self, _: Token) -> Result<(), Error> {
-        Err(Error::Unavailable(SIN_LLAVERO.into()))
-    }
-
-    fn load(&self) -> Result<Token, Error> {
-        Err(Error::Unavailable(SIN_LLAVERO.into()))
-    }
-
-    fn clear(&self) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub struct SecretStore {
-    #[allow(dead_code)]
-    target: String,
-    #[allow(dead_code)]
-    user: String,
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-impl SecretStore {
-    pub fn new(service: &str, name: &str) -> Self {
-        Self {
-            target: format!("{service}:{name}"),
-            user: name.to_owned(),
-        }
-    }
-
-    pub fn with_file_fallback(service: &str, name: &str, _data_dir: impl AsRef<Path>) -> Self {
-        Self::new(service, name)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn target(&self) -> &str {
-        &self.target
-    }
-
-    #[cfg(test)]
-    pub(crate) fn user(&self) -> &str {
-        &self.user
-    }
-
-    pub fn get(&self) -> Result<Option<String>, Error> {
-        Err(Error::Unavailable(SIN_LLAVERO.into()))
-    }
-
-    pub fn set(&self, _: &str) -> Result<(), Error> {
-        Err(Error::Unavailable(SIN_LLAVERO.into()))
-    }
-
-    pub fn delete(&self) -> Result<(), Error> {
-        Err(Error::Unavailable(SIN_LLAVERO.into()))
-    }
-}
-
 /// En Windows el llavero del sistema basta: no hay respaldo en archivo.
 #[cfg(windows)]
 impl SecretStore {
@@ -167,10 +100,6 @@ pub fn new_store(data_dir: impl AsRef<Path>) -> Box<dyn Store + Send + Sync> {
         #[cfg(target_os = "linux")]
         {
             Box::new(LinuxStore::new(data_dir))
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            Box::new(KeyringStore)
         }
     }
 }

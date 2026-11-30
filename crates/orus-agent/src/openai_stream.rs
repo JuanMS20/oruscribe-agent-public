@@ -303,103 +303,27 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axum::body::to_bytes;
     use axum::extract::Request;
-    use axum::http::{StatusCode, header};
-    use axum::response::{IntoResponse, Response};
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     use super::*;
+    use crate::tests_soporte::{
+        cabecera_stream, cerrar_stream, con_json, cuerpo_json, escribir_chunk, eventos, fragmentos,
+        leer_peticion, peticion, peticion_con_delta, servidor, servidor_crudo, sse,
+    };
     use crate::types::ChatRequest;
 
-    /// Servidor loopback con un handler para cualquier ruta.
-    async fn servidor<H, Fut>(handler: H) -> String
-    where
-        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Response> + Send + 'static,
-    {
-        let app = axum::Router::new().fallback(handler);
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    fn sse(cuerpo: impl Into<String>) -> Response {
-        ([(header::CONTENT_TYPE, "text/event-stream")], cuerpo.into()).into_response()
-    }
-
-    fn eventos(lineas: &[&str]) -> String {
-        let mut cuerpo = String::new();
-        for linea in lineas {
-            cuerpo.push_str(linea);
-            cuerpo.push_str("\n\n");
-        }
-        cuerpo
-    }
+    const CLAVE: &str = "sk-secreta-123456";
 
     fn proveedor(base: &str) -> OpenAICompat {
-        OpenAICompat::new(base, "sk-test").expect("el cliente HTTP debe armarse")
+        OpenAICompat::new(base, CLAVE).expect("el cliente HTTP debe armarse")
     }
 
-    fn proveedor_con_clave(base: &str, clave: &str) -> OpenAICompat {
-        OpenAICompat::new(base, clave).expect("el cliente HTTP debe armarse")
-    }
-
-    fn peticion() -> ChatRequest {
-        ChatRequest {
-            model: "m".to_owned(),
-            messages: vec![Message {
-                role: "user".to_owned(),
-                content: "hola".to_owned(),
-                ..Message::default()
-            }],
-            tools: Vec::new(),
-            on_delta: None,
-            max_output_tokens: 0,
-        }
-    }
-
-    fn fragmentos() -> Arc<Mutex<Vec<String>>> {
-        Arc::new(Mutex::new(Vec::new()))
-    }
-
-    fn peticion_con_delta(fragmentos: Arc<Mutex<Vec<String>>>) -> ChatRequest {
-        ChatRequest {
-            on_delta: Some(Box::new(move |texto: &str| {
-                fragmentos
-                    .lock()
-                    .expect("los fragmentos se comparten")
-                    .push(texto.to_owned());
-            })),
-            ..peticion()
-        }
-    }
-
-    async fn escribir_chunk(socket: &mut tokio::net::TcpStream, datos: &[u8]) {
-        socket
-            .write_all(format!("{:x}\r\n", datos.len()).as_bytes())
-            .await
-            .expect("tamaño del trozo");
-        socket.write_all(datos).await.expect("datos del trozo");
-        socket.write_all(b"\r\n").await.expect("fin del trozo");
-        socket.flush().await.expect("enviar el trozo");
-    }
-
-    async fn esperar_bandera(bandera: &AtomicBool) {
-        for _ in 0..300 {
-            if bandera.load(Ordering::SeqCst) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("la bandera no se encendió");
+    fn proveedor_sin_espera(base: &str) -> OpenAICompat {
+        let mut proveedor = proveedor(base);
+        proveedor.retry_delay = Some(Box::new(|_| Duration::ZERO));
+        proveedor
     }
 
     #[tokio::test]
@@ -432,89 +356,24 @@ mod tests {
         );
     }
 
+    /// Pide stream con uso y el uso sobrevive a un evento posterior sin él.
     #[tokio::test]
-    async fn stream_pide_stream_verdadero() {
-        let visto = Arc::new(Mutex::new(None::<Value>));
+    async fn pide_el_stream_con_uso_y_lo_contabiliza() {
+        let visto = Arc::new(Mutex::new(Value::Null));
         let servidor_url = servidor({
             let visto = Arc::clone(&visto);
             move |peticion: Request| {
                 let visto = Arc::clone(&visto);
                 async move {
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    let cuerpo =
-                        serde_json::from_slice(&bytes).expect("el pedido debe ser JSON válido");
-                    *visto.lock().expect("estado compartido") = Some(cuerpo);
-                    sse("data: {\"choices\":[{\"delta\":{\"content\":\"hola\"}}]}\n\ndata: [DONE]\n\n")
+                    *visto.lock().expect("estado compartido") = cuerpo_json(peticion).await;
+                    sse(eventos(&[
+                        r#"data: {"choices":[{"delta":{"content":"a"}}]}"#,
+                        r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+                        r#"data: {"choices":[{"delta":{"content":"b"}}]}"#,
+                        "data: [DONE]",
+                    ]))
                 }
             }
-        })
-        .await;
-
-        proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect("Chat debe responder");
-
-        let visto = visto
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
-        assert_eq!(visto["stream"], json!(true));
-    }
-
-    /// El servidor corta la ñ justo entre sus dos
-    /// bytes, como haría la red.
-    #[tokio::test]
-    async fn stream_junta_una_letra_partida_entre_dos_eventos() {
-        let linea = "data: {\"choices\":[{\"delta\":{\"content\":\"ñ\"}}]}\n\n".as_bytes();
-        let corte = linea
-            .iter()
-            .position(|byte| *byte == 0xC3)
-            .expect("la ñ empieza con C3")
-            + 1;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let tarea = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            let cabecera = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-            socket
-                .write_all(cabecera.as_bytes())
-                .await
-                .expect("cabecera");
-            escribir_chunk(&mut socket, &linea[..corte]).await;
-            escribir_chunk(&mut socket, &linea[corte..]).await;
-            escribir_chunk(&mut socket, b"data: [DONE]\n\n").await;
-            socket
-                .write_all(b"0\r\n\r\n")
-                .await
-                .expect("fin del cuerpo");
-            socket.shutdown().await.expect("cerrar");
-        });
-
-        let respuesta = proveedor(&format!("http://{addr}"))
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect("Chat debe responder");
-
-        assert_eq!(respuesta.message.content, "ñ");
-        tarea.await.expect("el servidor termina");
-    }
-
-    #[tokio::test]
-    async fn stream_junta_llamadas_partidas_en_varios_eventos() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse(eventos(&[
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_my_tasks","arguments":"{\"lim"}}]}}]}"#,
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"it\":5}"}}]}}]}"#,
-                "data: [DONE]",
-            ]))
         })
         .await;
 
@@ -523,49 +382,158 @@ mod tests {
             .await
             .expect("Chat debe responder");
 
-        let llamadas = respuesta
-            .message
-            .tool_calls
-            .as_deref()
-            .expect("la respuesta trae llamadas");
-        assert_eq!(llamadas.len(), 1);
-        assert_eq!(llamadas[0].id, "call_1");
-        assert_eq!(llamadas[0].name, "get_my_tasks");
-        assert_eq!(llamadas[0].args, json!({"limit": 5}));
-        assert!(!llamadas[0].invalid_args);
+        let visto = visto.lock().expect("estado compartido").clone();
+        assert_eq!(visto["stream"], json!(true));
+        assert_eq!(visto["stream_options"]["include_usage"], json!(true));
+        assert_eq!(respuesta.message.content, "ab");
+        assert_eq!(
+            (respuesta.prompt_tokens, respuesta.completion_tokens),
+            (5, 2),
+            "el uso no se pierde con un evento posterior sin usage"
+        );
     }
 
+    /// El servidor corta la ñ justo entre sus dos bytes, como haría la red.
     #[tokio::test]
-    async fn stream_avisa_cuando_la_respuesta_se_corta() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse("data: {\"choices\":[{\"delta\":{\"content\":\"a medias\"}}]}\n\n")
+    async fn stream_junta_una_letra_partida_entre_dos_eventos() {
+        let linea = "data: {\"choices\":[{\"delta\":{\"content\":\"ñ\"}}]}\n\n".as_bytes();
+        let corte = linea
+            .iter()
+            .position(|byte| *byte == 0xC3)
+            .expect("la ñ empieza con C3")
+            + 1;
+        let (trozo_uno, trozo_dos) = (linea[..corte].to_vec(), linea[corte..].to_vec());
+        let servidor_url = servidor_crudo(move |mut socket| {
+            let trozo_uno = trozo_uno.clone();
+            let trozo_dos = trozo_dos.clone();
+            async move {
+                leer_peticion(&mut socket).await;
+                cabecera_stream(&mut socket).await;
+                escribir_chunk(&mut socket, &trozo_uno).await;
+                escribir_chunk(&mut socket, &trozo_dos).await;
+                escribir_chunk(&mut socket, b"data: [DONE]\n\n").await;
+                cerrar_stream(&mut socket).await;
+            }
         })
         .await;
-        let visto = fragmentos();
 
-        let error = proveedor(&servidor_url)
-            .chat(peticion_con_delta(Arc::clone(&visto)))
-            .await
-            .expect_err("un corte sin [DONE] no es una respuesta completa");
-
-        assert_eq!(
-            error.to_string(),
-            "la respuesta del proveedor se cortó a mitad"
-        );
-        assert_eq!(*visto.lock().expect("fragmentos"), ["a medias".to_owned()]);
-
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse("data: {\"choices\":[{\"delta\":{\"content\":\"a medias\"}}]}\n\ndata: [DONE]\n")
-        })
-        .await;
-        let error = proveedor(&servidor_url)
+        let respuesta = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
-            .expect_err("un [DONE] sin línea vacía no cierra el stream");
-        assert_eq!(
-            error.to_string(),
-            "la respuesta del proveedor se cortó a mitad"
-        );
+            .expect("Chat debe responder");
+
+        assert_eq!(respuesta.message.content, "ñ");
+    }
+
+    /// Las llamadas se arman por `index`: los argumentos partidos se funden, el
+    /// nombre se asigna una vez y el id de respaldo sale del índice, no de la
+    /// posición (issue #93, #126). Sin `index` la llamada no puede fundirse.
+    #[tokio::test]
+    async fn stream_arma_las_llamadas_por_indice() {
+        for (nombre, lineas, esperado) in [
+            (
+                "argumentos partidos",
+                vec![
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_my_tasks","arguments":"{\"lim"}}]}}]}"#,
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"it\":5}"}}]}}]}"#,
+                    "data: [DONE]",
+                ],
+                Ok(vec![("call_1", "get_my_tasks", json!({"limit": 5}))]),
+            ),
+            (
+                "nombre repetido",
+                vec![
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"leer","arguments":"{\"ru"}}]}}]}"#,
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"leer","arguments":"ta\":\"a.txt\"}"}}]}}]}"#,
+                    "data: [DONE]",
+                ],
+                Ok(vec![("call_1", "leer", json!({"ruta": "a.txt"}))]),
+            ),
+            (
+                "índices del proveedor",
+                vec![
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"primera","arguments":"{}"}}]}}]}"#,
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":3,"function":{"name":"segunda","arguments":"{}"}}]}}]}"#,
+                    "data: [DONE]",
+                ],
+                Ok(vec![
+                    ("call_1", "primera", json!({})),
+                    ("call_3", "segunda", json!({})),
+                ]),
+            ),
+            (
+                "sin index",
+                vec![
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"leer","arguments":"{}"}}]}}]}"#,
+                    r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_2","function":{"name":"hora","arguments":"{}"}}]}}]}"#,
+                    "data: [DONE]",
+                ],
+                Err("index"),
+            ),
+        ] {
+            let servidor_url = servidor({
+                let lineas = lineas.clone();
+                move |_peticion: Request| {
+                    let lineas = lineas.clone();
+                    async move { sse(eventos(&lineas)) }
+                }
+            })
+            .await;
+            let resultado = proveedor(&servidor_url)
+                .chat(peticion_con_delta(fragmentos()))
+                .await;
+
+            match esperado {
+                Ok(queridas) => {
+                    let respuesta = resultado
+                        .unwrap_or_else(|error| panic!("{nombre}: Chat debe responder: {error}"));
+                    let llamadas = respuesta
+                        .message
+                        .tool_calls
+                        .as_deref()
+                        .unwrap_or_else(|| panic!("{nombre}: la respuesta trae llamadas"));
+                    assert_eq!(llamadas.len(), queridas.len(), "{nombre}");
+                    for (llamada, (id, tool, args)) in llamadas.iter().zip(queridas) {
+                        assert_eq!(llamada.id, id, "{nombre}");
+                        assert_eq!(llamada.name, tool, "{nombre}");
+                        assert_eq!(llamada.args, args, "{nombre}");
+                        assert!(!llamada.invalid_args, "{nombre}");
+                    }
+                }
+                Err(esperado) => {
+                    let error = resultado.expect_err("el stream inválido debe fallar");
+                    assert!(
+                        error.to_string().contains(esperado),
+                        "{nombre}: err = {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Un corte sin `[DONE]` (o con `[DONE]` sin la línea vacía que cierra el
+    /// evento) no es una respuesta completa y conserva la parcial vista.
+    #[tokio::test]
+    async fn stream_avisa_cuando_la_respuesta_se_corta() {
+        for cuerpo in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a medias\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a medias\"}}]}\n\ndata: [DONE]\n",
+        ] {
+            let servidor_url = servidor(move |_peticion: Request| async move { sse(cuerpo) }).await;
+            let error = proveedor(&servidor_url)
+                .chat(peticion_con_delta(fragmentos()))
+                .await
+                .expect_err("un corte sin [DONE] no es una respuesta completa");
+            assert_eq!(
+                error.to_string(),
+                "la respuesta del proveedor se cortó a mitad"
+            );
+            let parcial = error
+                .partial
+                .as_deref()
+                .expect("la parcial que la persona vio viaja en el error");
+            assert_eq!(parcial.message.content, "a medias");
+        }
     }
 
     #[tokio::test]
@@ -583,37 +551,37 @@ mod tests {
         assert_eq!(respuesta.message.content, "hola");
     }
 
-    /// En
-    /// Rust la cancelación es dejar caer el futuro: se aborta la tarea y el
+    /// En Rust la cancelación es dejar caer el futuro: se aborta la tarea y el
     /// servidor ve cerrarse la conexión.
     #[tokio::test]
     async fn stream_se_corta_al_cancelar() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let tarea_servidor = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            let cabecera = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-            socket
-                .write_all(cabecera.as_bytes())
-                .await
-                .expect("cabecera");
-            escribir_chunk(
-                &mut socket,
-                b"data: {\"choices\":[{\"delta\":{\"content\":\"uno\"}}]}\n\n",
-            )
-            .await;
-            // El cliente debe cortar al abortar la tarea.
-            loop {
-                match socket.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+        let cerrada = Arc::new(AtomicBool::new(false));
+        let servidor_url = servidor_crudo({
+            let cerrada = Arc::clone(&cerrada);
+            move |mut socket| {
+                let cerrada = Arc::clone(&cerrada);
+                async move {
+                    leer_peticion(&mut socket).await;
+                    cabecera_stream(&mut socket).await;
+                    escribir_chunk(
+                        &mut socket,
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"uno\"}}]}\n\n",
+                    )
+                    .await;
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => {
+                                cerrada.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
                 }
             }
-        });
+        })
+        .await;
 
         let llego = Arc::new(AtomicBool::new(false));
         let peticion = ChatRequest {
@@ -623,34 +591,40 @@ mod tests {
             })),
             ..peticion()
         };
-        let cliente = proveedor(&format!("http://{addr}"));
+        let cliente = proveedor(&servidor_url);
         let tarea = tokio::spawn(async move { cliente.chat(peticion).await });
 
-        esperar_bandera(&llego).await;
+        for _ in 0..300 {
+            if llego.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(llego.load(Ordering::SeqCst), "la bandera no se encendió");
         tarea.abort();
         let cancelada = tarea.await.expect_err("la tarea debe quedar cancelada");
         assert!(cancelada.is_cancelled());
 
-        tokio::time::timeout(Duration::from_secs(3), tarea_servidor)
-            .await
-            .expect("el servidor debe ver la conexión cerrada")
-            .expect("la tarea del servidor termina");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !cerrada.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("el servidor debe ver la conexión cerrada");
     }
 
     #[tokio::test]
     async fn stream_no_muestra_la_clave_en_el_error() {
-        const CLAVE: &str = "sk-secreta-123456";
         let servidor_url = servidor(|_peticion: Request| async {
-            (
-                StatusCode::UNAUTHORIZED,
-                [(header::CONTENT_TYPE, "application/json")],
+            con_json(
+                401,
                 format!(r#"{{"error":{{"message":"clave {CLAVE} rechazada"}}}}"#),
             )
-                .into_response()
         })
         .await;
 
-        let error = proveedor_con_clave(&servidor_url, CLAVE)
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("un 401 no es una respuesta");
@@ -662,7 +636,7 @@ mod tests {
         assert_eq!(error.status, 401);
     }
 
-    /// El 429 se reintenta antes de leer el cuerpo.
+    /// El 429 se reintenta antes de leer el cuerpo y no duplica el texto.
     #[tokio::test]
     async fn reintenta_el_stream_sin_duplicar_texto() {
         let llamadas = Arc::new(AtomicUsize::new(0));
@@ -672,18 +646,16 @@ mod tests {
                 let llamadas = Arc::clone(&llamadas);
                 async move {
                     if llamadas.fetch_add(1, Ordering::SeqCst) == 0 {
-                        return StatusCode::TOO_MANY_REQUESTS.into_response();
+                        return con_json(429, "");
                     }
                     sse("data: {\"choices\":[{\"delta\":{\"content\":\"hola\"}}]}\n\ndata: [DONE]\n\n")
                 }
             }
         })
         .await;
-        let mut cliente = proveedor(&servidor_url);
-        cliente.retry_delay = Some(Box::new(|_| Duration::ZERO));
         let visto = fragmentos();
 
-        let respuesta = cliente
+        let respuesta = proveedor_sin_espera(&servidor_url)
             .chat(peticion_con_delta(Arc::clone(&visto)))
             .await
             .expect("el segundo intento responde");
@@ -705,10 +677,7 @@ mod tests {
             .await
             .expect_err("un stream cortado por length no es completo");
 
-        assert_eq!(
-            error.to_string(),
-            "la respuesta se cortó por el límite de tokens del proveedor; pide una respuesta más corta o continúa en otro mensaje"
-        );
+        assert_eq!(error.to_string(), error_respuesta_cortada());
         let parcial = error
             .partial
             .as_deref()
@@ -716,74 +685,10 @@ mod tests {
         assert_eq!(parcial.message.content, "a medias");
     }
 
-    #[tokio::test]
-    async fn pide_el_uso_en_streaming() {
-        let visto = Arc::new(Mutex::new(None::<Value>));
-        let servidor_url = servidor({
-            let visto = Arc::clone(&visto);
-            move |peticion: Request| {
-                let visto = Arc::clone(&visto);
-                async move {
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    let cuerpo =
-                        serde_json::from_slice(&bytes).expect("el pedido debe ser JSON válido");
-                    *visto.lock().expect("estado compartido") = Some(cuerpo);
-                    sse(eventos(&[
-                        r#"data: {"choices":[{"delta":{"content":"hola"}}]}"#,
-                        r#"data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":7}}"#,
-                        "data: [DONE]",
-                    ]))
-                }
-            }
-        })
-        .await;
-
-        let respuesta = proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect("Chat debe responder");
-
-        let visto = visto
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
-        assert_eq!(visto["stream"], json!(true));
-        assert_eq!(visto["stream_options"]["include_usage"], json!(true));
-        assert_eq!(respuesta.prompt_tokens, 120);
-        assert_eq!(respuesta.completion_tokens, 7);
-    }
-
-    /// Un evento sin `usage` después del bloque final no borra el uso recibido
-    #[tokio::test]
-    async fn stream_conserva_el_uso_si_un_evento_posterior_no_lo_trae() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse(eventos(&[
-                r#"data: {"choices":[{"delta":{"content":"a"}}]}"#,
-                r#"data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
-                r#"data: {"choices":[{"delta":{"content":"b"}}]}"#,
-                "data: [DONE]",
-            ]))
-        })
-        .await;
-
-        let respuesta = proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect("Chat debe responder");
-
-        assert_eq!(respuesta.message.content, "ab");
-        assert_eq!(respuesta.prompt_tokens, 5);
-        assert_eq!(respuesta.completion_tokens, 2);
-    }
-
     /// Un evento con `error.message` se muestra como error del proveedor, con
     /// la clave redactada y el resumen de 300 runas.
     #[tokio::test]
     async fn stream_redacta_el_error_del_evento() {
-        const CLAVE: &str = "sk-secreta-123456";
         let servidor_url = servidor(|_peticion: Request| async {
             let mensaje = format!("la clave {CLAVE} no sirve {}", "z".repeat(500));
             let evento = json!({"error": {"message": mensaje}});
@@ -791,7 +696,7 @@ mod tests {
         })
         .await;
 
-        let error = proveedor_con_clave(&servidor_url, CLAVE)
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("el evento de error debe fallar");
@@ -807,54 +712,22 @@ mod tests {
         assert_eq!(resumen.chars().count(), 300);
     }
 
-    /// El corte sin [DONE] conserva la parcial que la persona ya vio: viaja
-    /// en el error para que el runner la guarde (issue #93).
-    #[tokio::test]
-    async fn stream_cortado_conserva_la_parcial() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse("data: {\"choices\":[{\"delta\":{\"content\":\"a medias\"}}]}\n\n")
-        })
-        .await;
-        let error = proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect_err("un corte sin [DONE] no es una respuesta completa");
-        assert_eq!(
-            error.to_string(),
-            "la respuesta del proveedor se cortó a mitad"
-        );
-        let parcial = error
-            .partial
-            .as_deref()
-            .expect("la parcial que la persona vio viaja en el error");
-        assert_eq!(parcial.message.content, "a medias");
-    }
-
     /// Un corte de red a mitad del stream también conserva la parcial vista.
     #[tokio::test]
     async fn corte_de_red_conserva_la_parcial() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let tarea = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            let cabecera = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-            socket
-                .write_all(cabecera.as_bytes())
-                .await
-                .expect("cabecera");
+        let servidor_url = servidor_crudo(|mut socket| async move {
+            leer_peticion(&mut socket).await;
+            cabecera_stream(&mut socket).await;
             escribir_chunk(
                 &mut socket,
                 b"data: {\"choices\":[{\"delta\":{\"content\":\"a medias\"}}]}\n\n",
             )
             .await;
             // Cierra sin el chunk final: la red se corta a mitad del stream.
-            socket.shutdown().await.expect("cerrar");
-        });
-        let error = proveedor(&format!("http://{addr}"))
+            let _ = socket.shutdown().await;
+        })
+        .await;
+        let error = proveedor(&servidor_url)
             .chat(peticion_con_delta(fragmentos()))
             .await
             .expect_err("la red se cortó a mitad del stream");
@@ -863,81 +736,6 @@ mod tests {
             .as_deref()
             .expect("la parcial vista sobrevive al corte de red");
         assert_eq!(parcial.message.content, "a medias");
-        tarea.await.expect("el servidor termina");
-    }
-
-    /// El spec manda el nombre una vez por índice; un proveedor que lo repite
-    /// en cada delta no puede producir "leerleer" (issue #93).
-    #[tokio::test]
-    async fn el_nombre_de_la_herramienta_se_asigna_una_vez() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse(eventos(&[
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"leer","arguments":"{\"ru"}}]}}]}"#,
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"leer","arguments":"ta\":\"a.txt\"}"}}]}}]}"#,
-                "data: [DONE]",
-            ]))
-        })
-        .await;
-        let respuesta = proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect("Chat debe responder");
-        let llamadas = respuesta
-            .message
-            .tool_calls
-            .as_deref()
-            .expect("la respuesta trae una llamada");
-        assert_eq!(llamadas.len(), 1);
-        assert_eq!(
-            llamadas[0].name, "leer",
-            "el nombre se asigna una vez, no se concatena"
-        );
-        assert_eq!(llamadas[0].args, json!({"ruta": "a.txt"}));
-    }
-
-    /// `index` es obligatorio en el spec de streaming: sin él, la llamada no
-    /// puede fundirse con la anterior en silencio (issue #93).
-    #[tokio::test]
-    async fn un_tool_call_sin_index_falla() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse(eventos(&[
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"leer","arguments":"{}"}}]}}]}"#,
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_2","function":{"name":"hora","arguments":"{}"}}]}}]}"#,
-                "data: [DONE]",
-            ]))
-        })
-        .await;
-        let error = proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect_err("un tool_call sin index debe fallar");
-        assert!(error.to_string().contains("index"), "err = {error}");
-    }
-
-    /// El id de respaldo sale del `index` del proveedor, no de la posición
-    /// del vector: dos llamadas con índices 1 y 3 no colisionan (issue #126).
-    #[tokio::test]
-    async fn stream_usa_el_indice_del_proveador_en_las_llamadas() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            sse(eventos(&[
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"primera","arguments":"{}"}}]}}]}"#,
-                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":3,"function":{"name":"segunda","arguments":"{}"}}]}}]}"#,
-                "data: [DONE]",
-            ]))
-        })
-        .await;
-
-        let respuesta = proveedor(&servidor_url)
-            .chat(peticion_con_delta(fragmentos()))
-            .await
-            .expect("Chat debe responder");
-        let llamadas = respuesta
-            .message
-            .tool_calls
-            .as_deref()
-            .expect("la respuesta trae llamadas");
-        let ids: Vec<_> = llamadas.iter().map(|llamada| llamada.id.as_str()).collect();
-        assert_eq!(ids, ["call_1", "call_3"]);
     }
 
     /// Un stream que termina sin texto y sin llamadas no cierra el turno

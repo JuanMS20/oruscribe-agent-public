@@ -9,6 +9,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows_sys::Win32::System::Com::{
@@ -19,7 +21,7 @@ use windows_sys::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
     SIGDN, SIGDN_FILESYSPATH,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
 use windows_sys::core::{GUID, HRESULT, IUnknown_Vtbl, PWSTR};
 
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`: lo devuelve `Show` al cancelar.
@@ -28,20 +30,32 @@ const CANCELADO: HRESULT = 0x8007_04C7_u32 as _;
 const IID_IFILEOPENDIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
 
 /// La costura real del binario publicado: abre el selector nativo de carpetas.
-pub struct SelectorCarpeta;
+pub struct SelectorCarpeta {
+    dueno: Arc<AtomicIsize>,
+}
+
+impl SelectorCarpeta {
+    pub fn new(dueno: Arc<AtomicIsize>) -> Self {
+        Self { dueno }
+    }
+}
 
 impl orus_api::PickFolder for SelectorCarpeta {
     fn elegir(&self) -> Result<Option<String>, String> {
-        let trabajo = abrir_dialogo;
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(trabajo)
-            }
-            _ => std::thread::spawn(trabajo)
-                .join()
-                .map_err(|_| "el selector de carpetas se cortó".to_owned())?,
-        }
+        let dueno = self.dueno.load(Ordering::Relaxed);
+        ejecutar_en_hilo_sta(move || abrir_dialogo(dueno))
     }
+}
+
+fn ejecutar_en_hilo_sta<T: Send + 'static>(
+    trabajo: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    std::thread::Builder::new()
+        .name("orus-folder-picker".to_owned())
+        .spawn(trabajo)
+        .map_err(|error| format!("no se pudo abrir el hilo del selector de carpetas: {error}"))?
+        .join()
+        .map_err(|_| "el selector de carpetas se cortó".to_owned())?
 }
 
 /// El prefijo común de toda interfaz COM. Los métodos propios de `IFileDialog`
@@ -144,10 +158,10 @@ fn vtable_item(item: *mut c_void) -> &'static VtblItemShell {
     unsafe { &**(item.cast::<*const VtblItemShell>()) }
 }
 
-fn abrir_dialogo() -> Result<Option<String>, String> {
+fn abrir_dialogo(dueno: isize) -> Result<Option<String>, String> {
     let _apartamento = Apartamento::nuevo()?;
     let dialogo = crear_dialogo()?;
-    mostrar(&dialogo)
+    mostrar(&dialogo, dueno)
 }
 
 /// Crea el diálogo por COM y deja fijadas las opciones de carpeta. No llama a
@@ -194,10 +208,14 @@ fn crear_dialogo() -> Result<Dialogo, String> {
 
 /// Muestra el diálogo ya creado y devuelve la carpeta elegida. `Ok(None)` es el
 /// usuario que canceló: no es un fallo y el borde responde 200 sin `path`.
-fn mostrar(dialogo: &Dialogo) -> Result<Option<String>, String> {
+fn mostrar(dialogo: &Dialogo, dueno_raw: isize) -> Result<Option<String>, String> {
     let vt = vtable_dialogo(dialogo.0);
 
-    let dueno: HWND = unsafe { GetForegroundWindow() };
+    let dueno: HWND = if dueno_raw != 0 && unsafe { IsWindow(dueno_raw as HWND) } != 0 {
+        dueno_raw as HWND
+    } else {
+        unsafe { GetForegroundWindow() }
+    };
     let hr = unsafe { (vt.show)(dialogo.0, dueno) };
     if hr == CANCELADO {
         return Ok(None);
@@ -266,5 +284,26 @@ mod tests {
         );
 
         drop(dialogo);
+    }
+
+    #[test]
+    fn crear_dialogo_no_hereda_mta_del_hilo_llamador() {
+        let mut guard = None;
+        let hr = unsafe {
+            CoInitializeEx(
+                ptr::null(),
+                windows_sys::Win32::System::Com::COINIT_MULTITHREADED as u32,
+            )
+        };
+        if hr == S_OK || hr == S_FALSE {
+            guard = Some(Apartamento);
+        }
+        let resultado = ejecutar_en_hilo_sta(|| {
+            let _apartamento = Apartamento::nuevo()?;
+            let _dialogo = crear_dialogo()?;
+            Ok(())
+        });
+        drop(guard);
+        resultado.expect("un llamador con COM MTA no puede romper el hilo STA del selector");
     }
 }

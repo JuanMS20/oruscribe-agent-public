@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -50,20 +50,29 @@ pub trait Refresh: Send + Sync {
 /// Cliente OAuth real: descubre el servidor y cambia el refresh token.
 pub struct OrgRefresh {
     client_id: Arc<Mutex<String>>,
-    http: reqwest::Client,
+    /// Perezoso: solo se construye al renovar una sesión, no al arrancar.
+    http: OnceLock<Option<reqwest::Client>>,
 }
 
 impl OrgRefresh {
-    pub fn new(client_id: impl Into<String>) -> Result<Self, SessionError> {
-        let http = reqwest::Client::builder()
-            .timeout(REFRESH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| SessionError::Connect(error.to_string()))?;
-        Ok(Self {
+    pub fn new(client_id: impl Into<String>) -> Self {
+        Self {
             client_id: Arc::new(Mutex::new(client_id.into())),
-            http,
-        })
+            http: OnceLock::new(),
+        }
+    }
+
+    fn cliente(&self) -> Result<&reqwest::Client, SessionError> {
+        self.http
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(REFRESH_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+            .ok_or_else(|| SessionError::Connect("no se pudo crear el cliente OAuth".to_owned()))
     }
 }
 
@@ -74,7 +83,8 @@ impl Refresh for OrgRefresh {
     }
 
     async fn refresh(&self, token: &Token) -> Result<Token, SessionError> {
-        let metadata = orus_auth::discover(&self.http, orus_auth::ISSUER)
+        let http = self.cliente()?;
+        let metadata = orus_auth::discover(http, orus_auth::ISSUER)
             .await
             .map_err(refresh_error)?;
         let config = orus_auth::Config {
@@ -82,7 +92,7 @@ impl Refresh for OrgRefresh {
             client_id: lock(&self.client_id).clone(),
             ..orus_auth::Config::default()
         };
-        orus_auth::refresh(&self.http, config, &token.refresh_token)
+        orus_auth::refresh(http, config, &token.refresh_token)
             .await
             .map_err(refresh_error)
     }

@@ -363,23 +363,20 @@ mod tests {
 
     use super::*;
 
-    /// #95: un error de herramienta que cita «401» (un estado de un tercero,
-    /// una ruta, un título) no puede tumbar la sesión.
+    /// #95/#148: el mapeo de errores distingue el estado estructurado de una
+    /// herramienta (nunca Auth por citar «401») y conserva la variante de
+    /// transporte para que `mcptools` reembolse el cupo.
     #[test]
-    fn un_error_de_herramienta_con_401_no_tumba_la_sesion() {
-        let error = OrgError::Tool {
+    fn tabla_de_mapeo_de_errores_de_org() {
+        let tool_401 = OrgError::Tool {
             tool: "buscar_tareas".to_owned(),
             message: "el servidor de terceros respondió 401 Unauthorized".to_owned(),
         };
         assert!(
-            matches!(org_error(error), SessionError::Tool(_)),
+            matches!(org_error(tool_401), SessionError::Tool(_)),
             "un 401 citado por una herramienta no es un 401 de la sesión"
         );
-    }
 
-    /// El estado estructurado de la subida sí manda: 401/403 son Auth.
-    #[test]
-    fn upload_status_401_y_403_son_auth() {
         for status in [401, 403] {
             let error = OrgError::UploadStatus {
                 status,
@@ -390,22 +387,16 @@ mod tests {
                 "status {status} tiene que ser Auth"
             );
         }
-    }
 
-    /// Un estado que no es de auth no se vuelve Auth aunque el cuerpo cite
-    /// «forbidden».
-    #[test]
-    fn upload_status_500_no_es_auth() {
         let error = OrgError::UploadStatus {
             status: 500,
             body: "forbidden".to_owned(),
         };
-        assert!(matches!(org_error(error), SessionError::Tool(_)));
-    }
+        assert!(
+            matches!(org_error(error), SessionError::Tool(_)),
+            "un estado que no es de auth no se vuelve Auth aunque el cuerpo cite forbidden"
+        );
 
-    /// El contexto de una herramienta hereda el estado del error envuelto.
-    #[test]
-    fn tool_context_hereda_el_status() {
         let error = OrgError::ToolContext {
             tool: "upload_task_file".to_owned(),
             source: Box::new(OrgError::UploadStatus {
@@ -413,17 +404,18 @@ mod tests {
                 body: String::new(),
             }),
         };
-        assert!(matches!(org_error(error), SessionError::Auth));
-    }
+        assert!(
+            matches!(org_error(error), SessionError::Auth),
+            "el contexto de una herramienta hereda el status del error envuelto"
+        );
 
-    /// #148: el transporte caído no se aplana a `Tool`; el adaptador del arnés
-    /// lo necesita entero para que `mcptools` reembolse el cupo de la lectura.
-    #[test]
-    fn sin_conexion_conserva_la_variante() {
-        assert!(matches!(
-            org_error(OrgError::NotConnected),
-            SessionError::Org(OrgError::NotConnected)
-        ));
+        assert!(
+            matches!(
+                org_error(OrgError::NotConnected),
+                SessionError::Org(OrgError::NotConnected)
+            ),
+            "sin conexión el transporte se conserva entero (#148)"
+        );
     }
 
     /// La cadena de fuentes del transporte deja las señales de rmcp; un

@@ -33,30 +33,25 @@ mod tests {
 
     use super::*;
 
+    /// Respeta `Retry-After`, crece con el intento y se corta en el tope.
     #[test]
-    fn espera_reintento_respeta_retry_after_y_tope() {
-        assert_eq!(espera_reintento(1, Some("2")), Duration::from_secs(2));
-        assert_eq!(espera_reintento(1, Some("3600")), ESPERA_MAXIMA);
-    }
-
-    /// La espera por defecto.
-    #[test]
-    fn espera_reintento_crece_y_se_corta() {
-        assert_eq!(espera_reintento(1, None), Duration::from_millis(500));
-        assert_eq!(espera_reintento(2, None), Duration::from_secs(1));
-        assert_eq!(espera_reintento(3, None), Duration::from_secs(2));
-        assert_eq!(espera_reintento(4, None), Duration::from_secs(4));
-        assert_eq!(espera_reintento(5, None), ESPERA_MAXIMA);
-        assert_eq!(
-            espera_reintento(1, Some("basura")),
-            Duration::from_millis(500),
-            "un Retry-After ilegible cae a la espera por defecto"
-        );
-    }
-
-    /// Las constantes.
-    #[test]
-    fn constantes_de_reintento() {
+    fn espera_reintento_y_constantes() {
+        for (intento, retry_after, querida) in [
+            (1, Some("2"), Duration::from_secs(2)),
+            (1, Some("3600"), ESPERA_MAXIMA),
+            (1, Some("basura"), Duration::from_millis(500)),
+            (1, None, Duration::from_millis(500)),
+            (2, None, Duration::from_secs(1)),
+            (3, None, Duration::from_secs(2)),
+            (4, None, Duration::from_secs(4)),
+            (5, None, ESPERA_MAXIMA),
+        ] {
+            assert_eq!(
+                espera_reintento(intento, retry_after),
+                querida,
+                "intento {intento}, Retry-After {retry_after:?}"
+            );
+        }
         assert_eq!(MAX_INTENTOS, 3);
         assert_eq!(ESPERA_MAXIMA, Duration::from_secs(5));
     }

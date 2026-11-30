@@ -415,7 +415,7 @@
           <p class="fine" id="diag-msg" style="text-align:left"></p>
           <div class="set-row"><div class="lbl"><b data-i18n="set.data">Carpeta de datos</b><small class="mono" id="ac-datadir">—</small></div></div>
           <p class="fine" id="update-msg" style="text-align:left"></p>
-          <div class="set-row" id="uninstall-row" style="display:none"><div class="lbl"><b data-i18n="set.uninstall">Desinstalar</b><small data-i18n="set.uninstallSub">Quita los accesos directos y el arranque con Windows.</small></div><button class="btn sm" style="color:var(--danger)" id="uninstall" data-i18n="set.uninstall">Desinstalar</button></div>
+          <div class="set-row" id="uninstall-row" style="display:none"><div class="lbl"><b data-i18n="set.uninstall">Desinstalar</b><small data-i18n="set.uninstallSub">Quita los accesos directos y el arranque automático.</small></div><button class="btn sm" style="color:var(--danger)" id="uninstall" data-i18n="set.uninstall">Desinstalar</button></div>
         </div>
         <div data-p="avisos" style="display:none">
           <h3 data-i18n="set.alerts">Avisos</h3><p class="sub" data-i18n="set.alertsSub">De dónde salen los avisos de este equipo.</p>
@@ -518,6 +518,19 @@
       <div class="field"><label class="lbl" data-i18n="bw.reason">Motivo</label><input class="input" id="bw-note" maxlength="500" data-t-placeholder="bw.ph" placeholder="Qué te bloquea y qué necesitas."></div>
       <div class="row" style="margin-top:16px"><button class="btn sm" id="bw-cancel" data-i18n="common.cancel">Cancelar</button><button class="btn sm primary" id="bw-send" data-i18n="bw.send">Bloquear tarea</button></div>
       <p class="fine" id="bw-status"></p>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="foldermodal" role="dialog" aria-modal="true" aria-labelledby="fld-title">
+  <div class="sheet form-sheet">
+    <div class="pane">
+      <button class="iconbtn close-x" id="fld-close" data-t-aria="common.close" aria-label="Cerrar"><svg class="i"><use href="#i-x"/></svg></button>
+      <h3 id="fld-title" data-i18n="agent.addFolder">Añadir carpeta</h3>
+      <p class="sub" data-i18n="agent.folderManual">Este equipo no tiene selector de carpetas. Escribe la ruta absoluta de la carpeta que quieres permitir:</p>
+      <div class="field"><label class="lbl" data-i18n="agent.addFolder">Añadir carpeta</label><input class="input" id="fld-path" maxlength="1024" placeholder="/home/usuario/proyecto" spellcheck="false" autocomplete="off"></div>
+      <div class="row" style="margin-top:16px"><button class="btn sm" id="fld-cancel" data-i18n="common.cancel">Cancelar</button><button class="btn sm primary" id="fld-send" data-i18n="common.continue">Continuar</button></div>
+      <p class="fine" id="fld-status"></p>
     </div>
   </div>
 </div>

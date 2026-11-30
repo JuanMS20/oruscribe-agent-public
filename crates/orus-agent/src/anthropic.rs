@@ -510,92 +510,69 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use axum::body::to_bytes;
     use axum::extract::Request;
-    use axum::http::{StatusCode, header};
-    use axum::response::{IntoResponse, Response};
     use orus_core::Image;
-    use serde_json::{Value, json};
+    use serde_json::Value;
 
     use super::*;
-    use crate::openai::MAX_CUERPO_ERR;
+    use crate::tests_soporte::{
+        Contrato, cabecera, cabecera_stream, cerrar_stream, con_json, cuerpo_json, escribir_chunk,
+        leer_peticion, peticion, servidor, servidor_crudo,
+    };
 
     const RESPUESTA_SIMPLE: &str = r#"{"content":[{"type":"text","text":"hola"}],"usage":{"input_tokens":11,"output_tokens":5}}"#;
-
-    /// Servidor loopback con un handler para cualquier ruta.
-    async fn servidor<H, Fut>(handler: H) -> String
-    where
-        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Response> + Send + 'static,
-    {
-        let app = axum::Router::new().fallback(handler);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    fn con_json(status: u16, cuerpo: &str) -> Response {
-        (
-            StatusCode::from_u16(status).expect("código HTTP válido"),
-            [(header::CONTENT_TYPE, "application/json")],
-            cuerpo.to_owned(),
-        )
-            .into_response()
-    }
+    const CLAVE: &str = "sk-ant-secreta";
 
     fn proveedor(base: &str) -> Anthropic {
-        Anthropic::new(base, "sk-ant-test").expect("el cliente HTTP debe armarse")
+        Anthropic::new(base, CLAVE).expect("el cliente HTTP debe armarse")
     }
 
-    fn proveedor_con_clave(base: &str, clave: &str) -> Anthropic {
-        Anthropic::new(base, clave).expect("el cliente HTTP debe armarse")
-    }
-
-    fn proveedor_sin_espera(base: &str) -> Anthropic {
+    /// El mismo cliente sin espera real entre reintentos.
+    fn rapido(base: &str) -> Arc<dyn Provider> {
         let mut proveedor = proveedor(base);
         proveedor.retry_delay = Some(Box::new(|_| Duration::ZERO));
-        proveedor
+        Arc::new(proveedor)
     }
 
-    fn peticion() -> ChatRequest {
-        ChatRequest {
-            model: "m".to_owned(),
-            messages: vec![Message {
-                role: "user".to_owned(),
-                content: "hola".to_owned(),
-                ..Message::default()
-            }],
-            tools: Vec::new(),
-            on_delta: None,
-            max_output_tokens: 0,
+    fn contrato() -> Contrato {
+        Contrato {
+            nombre: "anthropic",
+            crear: rapido,
+            respuesta_ok: RESPUESTA_SIMPLE,
+            clave: CLAVE,
+            marca_clave: "***",
         }
     }
 
     #[tokio::test]
-    async fn clasifica_los_errores_http_para_reintentar() {
+    async fn rechaza_direcciones_inseguras() {
+        crate::tests_soporte::rechaza_direccion_insegura(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn reintenta_solo_lo_pasajero() {
+        crate::tests_soporte::clasifica_reintentos(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn no_sigue_redirecciones() {
+        crate::tests_soporte::no_sigue_redirecciones(&contrato()).await;
+    }
+
+    #[tokio::test]
+    async fn redacta_la_clave_en_errores() {
+        crate::tests_soporte::redacta_la_clave(&contrato()).await;
+    }
+
+    /// En streaming el 429 llega antes de leer el cuerpo: mismo contrato y sin
+    /// emitir deltas.
+    #[tokio::test]
+    async fn el_429_en_streaming_no_emite_deltas() {
         const CUERPO: &str =
             r#"{"type":"error","error":{"type":"rate_limit_error","message":"espera"}}"#;
         let servidor_url = servidor(|_peticion: Request| async { con_json(429, CUERPO) }).await;
-
-        let error = proveedor_sin_espera(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect_err("un 429 debe fallar");
-        assert_eq!(error.status, 429);
-        assert!(
-            error.is_transient(),
-            "un 429 del proveedor debe clasificarse como transitorio"
-        );
-
-        // En streaming el error llega antes de leer el cuerpo: mismo contrato
-        // y sin emitir deltas.
         let emitidos = Arc::new(AtomicUsize::new(0));
-        let error = proveedor_sin_espera(&servidor_url)
+        let error = rapido(&servidor_url)
             .chat(ChatRequest {
                 on_delta: Some(Box::new({
                     let emitidos = Arc::clone(&emitidos);
@@ -618,59 +595,27 @@ mod tests {
 
     #[tokio::test]
     async fn envia_cabecera_ruta_y_herramientas() {
-        struct Visto {
-            ruta: String,
-            x_api_key: String,
-            authorization: String,
-            version: String,
-            content_type: String,
-            cuerpo: Value,
-        }
-
-        let visto = Arc::new(Mutex::new(None::<Visto>));
+        type Visto = (String, String, String, String, String, Value);
+        let vistos = Arc::new(Mutex::new(Vec::<Visto>::new()));
         let servidor_url = servidor({
-            let visto = Arc::clone(&visto);
+            let vistos = Arc::clone(&vistos);
             move |peticion: Request| {
-                let visto = Arc::clone(&visto);
+                let vistos = Arc::clone(&vistos);
                 async move {
                     let ruta = peticion.uri().path().to_owned();
-                    let x_api_key = peticion
-                        .headers()
-                        .get("x-api-key")
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let authorization = peticion
-                        .headers()
-                        .get(header::AUTHORIZATION)
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let version = peticion
-                        .headers()
-                        .get("anthropic-version")
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let content_type = peticion
-                        .headers()
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    let cuerpo =
-                        serde_json::from_slice(&bytes).expect("el pedido debe ser JSON válido");
-                    *visto.lock().expect("estado compartido") = Some(Visto {
+                    let x_api_key = cabecera(peticion.headers(), "x-api-key");
+                    let authorization = cabecera(peticion.headers(), "authorization");
+                    let version = cabecera(peticion.headers(), "anthropic-version");
+                    let content_type = cabecera(peticion.headers(), "content-type");
+                    let cuerpo = cuerpo_json(peticion).await;
+                    vistos.lock().expect("estado compartido").push((
                         ruta,
                         x_api_key,
                         authorization,
                         version,
                         content_type,
                         cuerpo,
-                    });
+                    ));
                     con_json(200, RESPUESTA_SIMPLE)
                 }
             }
@@ -678,7 +623,7 @@ mod tests {
         .await;
 
         let esquema = json!({"type": "object", "properties": {"ruta": {"type": "string"}}});
-        let respuesta = proveedor(&format!("{servidor_url}/"))
+        let respuesta = proveedor(&servidor_url)
             .chat(ChatRequest {
                 model: "modelo-x".to_owned(),
                 messages: vec![
@@ -710,33 +655,6 @@ mod tests {
             })
             .await
             .expect("Chat debe responder");
-
-        let primero = visto
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
-        assert_eq!(primero.ruta, "/v1/messages");
-        assert_eq!(primero.x_api_key, "sk-ant-test");
-        assert_eq!(primero.authorization, "");
-        assert_eq!(primero.version, "2023-06-01");
-        assert!(primero.content_type.starts_with("application/json"));
-        assert_eq!(primero.cuerpo["model"], "modelo-x");
-        assert_eq!(primero.cuerpo["max_tokens"], 321);
-        assert_eq!(primero.cuerpo["system"], "eres concreto");
-        assert_eq!(primero.cuerpo["tool_choice"], json!({"type": "auto"}));
-        assert!(
-            primero.cuerpo.get("stream").is_none(),
-            "sin OnDelta no debe pedir stream"
-        );
-        let herramientas = primero.cuerpo["tools"].as_array().expect("tools");
-        assert_eq!(herramientas.len(), 2);
-        assert_eq!(herramientas[0]["name"], "leer");
-        assert_eq!(herramientas[0]["input_schema"], esquema);
-        assert_eq!(
-            herramientas[1]["input_schema"],
-            json!({"type": "object", "properties": {}})
-        );
         assert_eq!(respuesta.message.content, "hola");
 
         proveedor(&servidor_url)
@@ -746,12 +664,36 @@ mod tests {
             })
             .await
             .expect("Chat debe respetar el tope del proveedor");
-        let segundo = visto
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el segundo pedido");
-        assert_eq!(segundo.cuerpo["max_tokens"], 4096);
+
+        {
+            let vistos = vistos.lock().expect("estado compartido");
+            let (ruta, x_api_key, authorization, version, content_type, cuerpo) = &vistos[0];
+            assert_eq!(ruta, "/v1/messages");
+            assert_eq!(x_api_key, CLAVE);
+            assert_eq!(authorization, "");
+            assert_eq!(version, "2023-06-01");
+            assert!(content_type.starts_with("application/json"));
+            assert_eq!(cuerpo["model"], "modelo-x");
+            assert_eq!(cuerpo["max_tokens"], 321);
+            assert_eq!(cuerpo["system"], "eres concreto");
+            assert_eq!(cuerpo["tool_choice"], json!({"type": "auto"}));
+            assert!(
+                cuerpo.get("stream").is_none(),
+                "sin OnDelta no debe pedir stream"
+            );
+            let herramientas = cuerpo["tools"].as_array().expect("tools");
+            assert_eq!(herramientas.len(), 2);
+            assert_eq!(herramientas[0]["name"], "leer");
+            assert_eq!(herramientas[0]["input_schema"], esquema);
+            assert_eq!(
+                herramientas[1]["input_schema"],
+                json!({"type": "object", "properties": {}})
+            );
+            assert_eq!(
+                vistos[1].5["max_tokens"], 4096,
+                "el tope del proveedor limita el pedido"
+            );
+        }
 
         // Con auth Bearer se cambia `x-api-key` por `Authorization: Bearer`.
         let captura = Arc::new(Mutex::new(None::<(String, String)>));
@@ -760,18 +702,8 @@ mod tests {
             move |peticion: Request| {
                 let captura = Arc::clone(&captura);
                 async move {
-                    let authorization = peticion
-                        .headers()
-                        .get(header::AUTHORIZATION)
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
-                    let x_api_key = peticion
-                        .headers()
-                        .get("x-api-key")
-                        .and_then(|valor| valor.to_str().ok())
-                        .unwrap_or("")
-                        .to_owned();
+                    let authorization = cabecera(peticion.headers(), "authorization");
+                    let x_api_key = cabecera(peticion.headers(), "x-api-key");
                     *captura.lock().expect("estado compartido") = Some((authorization, x_api_key));
                     con_json(200, RESPUESTA_SIMPLE)
                 }
@@ -786,23 +718,19 @@ mod tests {
             .expect("estado compartido")
             .take()
             .expect("el servidor recibió el pedido");
-        assert_eq!(authorization, "Bearer sk-ant-test");
+        assert_eq!(authorization, format!("Bearer {CLAVE}"));
         assert_eq!(x_api_key, "");
     }
 
     #[tokio::test]
     async fn system_y_tool_results_se_traducen() {
-        let cuerpo = Arc::new(Mutex::new(None::<Value>));
+        let cuerpo = Arc::new(Mutex::new(Value::Null));
         let servidor_url = servidor({
             let cuerpo = Arc::clone(&cuerpo);
             move |peticion: Request| {
                 let cuerpo = Arc::clone(&cuerpo);
                 async move {
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    *cuerpo.lock().expect("estado compartido") =
-                        Some(serde_json::from_slice(&bytes).expect("el pedido debe ser JSON"));
+                    *cuerpo.lock().expect("estado compartido") = cuerpo_json(peticion).await;
                     con_json(200, RESPUESTA_SIMPLE)
                 }
             }
@@ -859,11 +787,7 @@ mod tests {
             .await
             .expect("Chat debe responder");
 
-        let cuerpo = cuerpo
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
+        let cuerpo = cuerpo.lock().expect("estado compartido").clone();
         let mensajes = cuerpo["messages"].as_array().expect("messages");
         // El system no viaja como mensaje; los dos tool van juntos.
         assert_eq!(mensajes.len(), 4);
@@ -917,37 +841,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_muestra_la_clave_en_errores() {
-        const CLAVE: &str = "sk-ant-secreta";
-        let cuerpo = format!("la clave {CLAVE} no sirve {}", "Z".repeat(1000));
-        let servidor_url = servidor(move |_peticion: Request| {
-            let cuerpo = cuerpo.clone();
-            async move { con_json(401, &cuerpo) }
-        })
-        .await;
-
-        let error = proveedor_con_clave(&servidor_url, CLAVE)
-            .chat(peticion())
-            .await
-            .expect_err("un 401 debe fallar");
-        let mensaje = error.to_string();
-        assert!(
-            !mensaje.contains(CLAVE),
-            "el error muestra la clave: {mensaje}"
-        );
-        assert!(
-            mensaje.contains("***"),
-            "falta la clave cambiada por ***: {mensaje}"
-        );
-        assert!(mensaje.contains("401"), "falta el código 401: {mensaje}");
-        let zetas = mensaje.matches('Z').count();
-        assert!(
-            zetas > 0 && zetas <= MAX_CUERPO_ERR,
-            "el cuerpo tiene {zetas} caracteres, quería entre 1 y {MAX_CUERPO_ERR}"
-        );
-    }
-
-    #[tokio::test]
     async fn muestra_el_error_del_proveedor_con_respuesta_200() {
         const RESPUESTA: &str =
             r#"{"type":"error","error":{"type":"overloaded_error","message":"sobrecargado"}}"#;
@@ -968,24 +861,25 @@ mod tests {
         );
     }
 
+    /// Un 200 sin texto ni tool_use no puede cerrar el turno en blanco: lo que
+    /// no se entendió no es una respuesta (issue #93).
     #[tokio::test]
-    async fn sin_bloques_en_respuesta_200() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            con_json(
-                200,
-                r#"{"content":null,"usage":{"input_tokens":0,"output_tokens":0}}"#,
-            )
-        })
-        .await;
-
-        let error = proveedor(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect_err("un 200 sin bloques debe fallar");
-        assert!(
-            error.to_string().contains("no devolvió ninguna respuesta"),
-            "err = {error}"
-        );
+    async fn rechaza_un_200_sin_respuesta() {
+        for cuerpo in [
+            r#"{"content":null,"usage":{"input_tokens":0,"output_tokens":0}}"#,
+            r#"{"content":[{"type":"thinking","thinking":"razonando"}],"usage":{"input_tokens":3,"output_tokens":1}}"#,
+        ] {
+            let servidor_url =
+                servidor(move |_peticion: Request| async move { con_json(200, cuerpo) }).await;
+            let error = proveedor(&servidor_url)
+                .chat(peticion())
+                .await
+                .expect_err("un 200 sin respuesta válida debe fallar");
+            assert!(
+                error.to_string().contains("no devolvió ninguna respuesta"),
+                "err = {error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1011,147 +905,6 @@ mod tests {
             .as_deref()
             .expect("la respuesta parcial viaja en el error");
         assert_eq!(parcial.message.content, "a medias");
-    }
-
-    #[tokio::test]
-    async fn antecede_un_turno_si_el_historial_empieza_en_assistant() {
-        let cuerpo = Arc::new(Mutex::new(None::<Value>));
-        let servidor_url = servidor({
-            let cuerpo = Arc::clone(&cuerpo);
-            move |peticion: Request| {
-                let cuerpo = Arc::clone(&cuerpo);
-                async move {
-                    let bytes = to_bytes(peticion.into_body(), usize::MAX)
-                        .await
-                        .expect("cuerpo del pedido");
-                    *cuerpo.lock().expect("estado compartido") =
-                        Some(serde_json::from_slice(&bytes).expect("el pedido debe ser JSON"));
-                    con_json(200, RESPUESTA_SIMPLE)
-                }
-            }
-        })
-        .await;
-        proveedor(&servidor_url)
-            .chat(ChatRequest {
-                model: "m".to_owned(),
-                messages: vec![Message {
-                    role: "assistant".to_owned(),
-                    content: "ya respondí".to_owned(),
-                    ..Message::default()
-                }],
-                tools: Vec::new(),
-                on_delta: None,
-                max_output_tokens: 0,
-            })
-            .await
-            .expect("Chat debe responder");
-
-        let cuerpo = cuerpo
-            .lock()
-            .expect("estado compartido")
-            .take()
-            .expect("el servidor recibió el pedido");
-        let mensajes = cuerpo["messages"].as_array().expect("messages");
-        assert!(mensajes.len() >= 2, "faltó el turno antepuesto");
-        assert_eq!(mensajes[0]["role"], "user");
-        assert_eq!(
-            mensajes[0]["content"][0]["text"],
-            "(continúa la conversación)"
-        );
-        assert_eq!(mensajes[1]["role"], "assistant");
-    }
-
-    #[tokio::test]
-    async fn no_reintenta_un_error_que_no_es_pasajero() {
-        let llamadas = Arc::new(AtomicUsize::new(0));
-        let servidor_url = servidor({
-            let llamadas = Arc::clone(&llamadas);
-            move |_peticion: Request| {
-                let llamadas = Arc::clone(&llamadas);
-                async move {
-                    llamadas.fetch_add(1, Ordering::SeqCst);
-                    con_json(
-                        400,
-                        r#"{"type":"error","error":{"message":"petición inválida"}}"#,
-                    )
-                }
-            }
-        })
-        .await;
-
-        proveedor_sin_espera(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect_err("un 400 no se reintenta");
-        assert_eq!(llamadas.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn no_sigue_redirecciones() {
-        let destino_llamadas = Arc::new(AtomicUsize::new(0));
-        let destino = servidor({
-            let destino_llamadas = Arc::clone(&destino_llamadas);
-            move |_peticion: Request| {
-                let destino_llamadas = Arc::clone(&destino_llamadas);
-                async move {
-                    destino_llamadas.fetch_add(1, Ordering::SeqCst);
-                    con_json(200, RESPUESTA_SIMPLE)
-                }
-            }
-        })
-        .await;
-        let origen = servidor(move |_peticion: Request| {
-            let destino = destino.clone();
-            async move {
-                let mut respuesta = con_json(302, "");
-                *respuesta.status_mut() = StatusCode::FOUND;
-                respuesta.headers_mut().insert(
-                    header::LOCATION,
-                    format!("{destino}/v1/messages")
-                        .parse()
-                        .expect("Location válido"),
-                );
-                respuesta
-            }
-        })
-        .await;
-
-        let error = proveedor(&origen)
-            .chat(peticion())
-            .await
-            .expect_err("el proveedor redirigió y el cliente no debía seguir");
-        assert_eq!(error.status, 302);
-        assert_eq!(
-            destino_llamadas.load(Ordering::SeqCst),
-            0,
-            "la petición con la clave llegó al destino de la redirección"
-        );
-    }
-
-    #[tokio::test]
-    async fn reintenta_429_y_5xx() {
-        let llamadas = Arc::new(AtomicUsize::new(0));
-        let servidor_url = servidor({
-            let llamadas = Arc::clone(&llamadas);
-            move |_peticion: Request| {
-                let llamadas = Arc::clone(&llamadas);
-                async move {
-                    match llamadas.fetch_add(1, Ordering::SeqCst) {
-                        0 => con_json(429, r#"{"error":{"message":"espera"}}"#),
-                        1 => con_json(502, r#"{"error":{"message":"caído"}}"#),
-                        _ => con_json(200, RESPUESTA_SIMPLE),
-                    }
-                }
-            }
-        })
-        .await;
-
-        let respuesta = proveedor_sin_espera(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect("el tercer intento responde");
-        assert_eq!(respuesta.message.content, "hola");
-        assert_eq!(llamadas.load(Ordering::SeqCst), 3);
     }
 
     /// Cubre lo que el contrato fija fuera de los doce tests de la tarjeta: imagen
@@ -1210,7 +963,8 @@ mod tests {
 
     /// La API exige alternancia: dos user seguidos (un turno fallido deja el
     /// user colgando) se funden en un mensaje, y lo mismo assistant/assistant
-    /// y el user que sigue a un grupo de tool_result (issue #93).
+    /// y el user que sigue a un grupo de tool_result (issue #93). Un historial
+    /// que empieza en assistant recibe el turno de cortesía delante.
     #[test]
     fn funde_roles_consecutivos() {
         let (_, mensajes) = convertir_mensajes_anthropic(&[
@@ -1284,90 +1038,44 @@ mod tests {
         assert_eq!(mensajes[2].content[1].text, "gracias");
     }
 
-    /// Un 200 con solo bloques de tipo desconocido no puede cerrar el turno en
-    /// blanco: lo que no se entendió no es una respuesta (issue #93).
-    #[tokio::test]
-    async fn rechaza_un_200_con_solo_bloques_desconocidos() {
-        let servidor_url = servidor(|_peticion: Request| async {
-            con_json(
-                200,
-                r#"{"content":[{"type":"thinking","thinking":"razonando"}],"usage":{"input_tokens":3,"output_tokens":1}}"#,
-            )
-        })
-        .await;
-        let error = proveedor(&servidor_url)
-            .chat(peticion())
-            .await
-            .expect_err("un 200 sin texto ni tool_use debe fallar");
-        assert!(
-            error.to_string().contains("no devolvió ninguna respuesta"),
-            "err = {error}"
-        );
-    }
-
     /// El plazo de 120 s del cliente es TOTAL y corta un stream sano que dura
     /// más. En streaming el plazo debe ser por lectura (issue #93): acá el
     /// cliente de prueba lleva un plazo total de 120 ms y el stream dura
     /// 250 ms; con read_timeout el stream llega entero.
     #[tokio::test]
     async fn el_stream_no_se_corta_con_el_plazo_total() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn chunk(socket: &mut tokio::net::TcpStream, datos: &[u8]) {
-            socket
-                .write_all(format!("{:x}\r\n", datos.len()).as_bytes())
-                .await
-                .expect("tamaño del trozo");
-            socket.write_all(datos).await.expect("datos del trozo");
-            socket.write_all(b"\r\n").await.expect("fin del trozo");
-            socket.flush().await.expect("enviar el trozo");
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        let tarea = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("aceptar conexión");
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer).await;
-            let cabecera = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-            socket
-                .write_all(cabecera.as_bytes())
-                .await
-                .expect("cabecera");
-            chunk(
+        let servidor_url = servidor_crudo(|mut socket| async move {
+            leer_peticion(&mut socket).await;
+            cabecera_stream(&mut socket).await;
+            escribir_chunk(
                 &mut socket,
                 b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
             )
             .await;
-            chunk(
+            escribir_chunk(
                 &mut socket,
                 b"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
             )
             .await;
-            chunk(
+            escribir_chunk(
                 &mut socket,
                 b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"uno\"}}\n\n",
             )
             .await;
             tokio::time::sleep(Duration::from_millis(250)).await;
-            chunk(
+            escribir_chunk(
                 &mut socket,
                 b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" dos\"}}\n\n",
             )
             .await;
-            chunk(&mut socket, b"data: {\"type\":\"message_stop\"}\n\n").await;
-            socket
-                .write_all(b"0\r\n\r\n")
-                .await
-                .expect("fin del cuerpo");
-            socket.shutdown().await.expect("cerrar");
-        });
+            escribir_chunk(&mut socket, b"data: {\"type\":\"message_stop\"}\n\n").await;
+            cerrar_stream(&mut socket).await;
+        })
+        .await;
 
         let cliente = Anthropic {
-            base_url: format!("http://{addr}"),
-            api_key: "sk-ant-test".to_owned(),
+            base_url: servidor_url,
+            api_key: CLAVE.to_owned(),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_millis(120))
                 .build()
@@ -1376,18 +1084,13 @@ mod tests {
             max_tokens: 0,
             auth_bearer: false,
         };
-        let visto = Arc::new(Mutex::new(Vec::new()));
-        let copia = Arc::clone(&visto);
         let respuesta = cliente
             .chat(ChatRequest {
-                on_delta: Some(Box::new(move |texto: &str| {
-                    copia.lock().expect("fragmentos").push(texto.to_owned());
-                })),
+                on_delta: Some(Box::new(|_texto: &str| {})),
                 ..peticion()
             })
             .await
             .expect("un stream sano no se corta por el plazo total");
         assert_eq!(respuesta.message.content, "uno dos");
-        tarea.await.expect("el servidor termina");
     }
 }

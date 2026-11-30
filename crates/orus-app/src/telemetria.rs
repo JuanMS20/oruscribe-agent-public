@@ -162,24 +162,34 @@ pub struct Telemetry {
     version: String,
     estado: Mutex<Estado>,
     sin_vuelo: Condvar,
-    http: Option<reqwest::Client>,
+    /// Perezoso: construir el cliente TLS cuesta milisegundos y la mayoría de
+    /// arranques no envían nada.
+    http: OnceLock<Option<reqwest::Client>>,
 }
 
 impl Telemetry {
     pub fn new(enabled: bool, version: impl Into<String>, dsn: Option<SentryDsn>) -> Arc<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(TIMEOUT_ASYNC)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .ok();
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
             dsn,
             version: version.into(),
             estado: Mutex::new(Estado::default()),
             sin_vuelo: Condvar::new(),
-            http,
+            http: OnceLock::new(),
         })
+    }
+
+    /// Cliente HTTP del enviador, creado la primera vez que hace falta.
+    fn cliente(&self) -> Option<reqwest::Client> {
+        self.http
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(TIMEOUT_ASYNC)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .ok()
+            })
+            .clone()
     }
 
     pub fn compartida() -> Arc<Self> {
@@ -272,7 +282,7 @@ impl Telemetry {
         };
         let auth = dsn.auth_header(&self.version);
         let url = dsn.store_url;
-        let http = self.http.clone();
+        let http = self.cliente();
         let envio = async move { enviar_payload(http, url, auth, payload).await };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -316,7 +326,7 @@ impl Telemetry {
         };
         let auth = dsn.auth_header(&self.version);
         let url = dsn.store_url;
-        let http = self.http.clone();
+        let http = self.cliente();
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
         let hilo = std::thread::Builder::new()
             .name("orus-panic-report".to_owned())

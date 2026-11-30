@@ -1,7 +1,7 @@
 // Vista Agente (Chat IA): proveedores, herramientas, aprobaciones, reglas y sesiones.
-import { T } from "../i18n.js";
+import { T, getLang } from "../i18n.js";
 import { $, $$, esc, showEl, md, toast, fmtBytes, reportarError, migaUI } from "../dom.js";
-import { api, LONG_ACTION_TIMEOUT_MS, AGENT_SEND_TIMEOUT_MS } from "../api.js";
+import { api, pickFolderPath, LONG_ACTION_TIMEOUT_MS, AGENT_SEND_TIMEOUT_MS } from "../api.js";
 import { S, R } from "../state.js";
 import { fmtDate, renderPanel } from "./work.js";
 import { loadAgentProviders, loadAgentModels, providerByBase, agentBase } from "./agent-proveedores.js";
@@ -56,17 +56,19 @@ function agentError(msg) {
 }
 const agentMsg = (el, text, err) => { el.textContent = text; el.classList.toggle("agent-err", !!err); };
 
-// Pregunta cada 400 ms solo mientras el agente trabaja. Una petición en
-// vuelo a la vez: sin la guarda, una respuesta lenta apila sondeos y el
-// llavero del sistema se lee una vez por cada uno. Guarda la generación de
-// `me` de la petición: un cambio de org la invalida y la deja volver a
-// arrancar (#125). Cero significa que no hay sondeo en vuelo.
+// Pregunta mientras el agente trabaja, no más de una vez por segundo y cuarto.
+// Una petición en vuelo a la vez: sin la guarda, una respuesta lenta apila
+// sondeos y el llavero del sistema se lee una vez por cada uno. Con la pestaña
+// oculta no se sondea. Guarda la generación de `me` de la petición: un cambio
+// de org la invalida y la deja volver a arrancar (#125). Cero significa que no
+// hay sondeo en vuelo.
+const AGENT_WATCH_MS = 1200;
 
 // Como LOGIN_POLL_ERRORS_MAX: un blip de red no es un fallo persistente.
 const AGENT_WATCH_ERRORS_MAX = 5;
 let agentWatchErrors = 0, agentRetryTimer = null;
 export function agentWatch(on) {
-  if (on && S.view === "agent" && !agentTimer) agentTimer = setInterval(loadAgent, 400);
+  if (on && S.view === "agent" && !agentTimer) agentTimer = setInterval(loadAgent, AGENT_WATCH_MS);
   if (!on) {
     if (agentTimer) { clearInterval(agentTimer); agentTimer = null; }
     if (agentRetryTimer !== null) { clearTimeout(agentRetryTimer); agentRetryTimer = null; }
@@ -74,6 +76,7 @@ export function agentWatch(on) {
 }
 
 export async function loadAgent() {
+  if (document.hidden) return;
   if (R.agentLoading) {
     R.agentPendiente = true;
     return;
@@ -297,7 +300,7 @@ export function paintWakeLog() {
     return;
   }
   $("#agent-wake-items").innerHTML = lista.slice().reverse().map((e) =>
-    '<div class="agent-wake-item"><small class="mono">' + esc(e.at.slice(11, 16)) + "</small> <b>" + esc(wakeKindLabel(e.kind)) + "</b> " + esc(e.result) + "</div>"
+    '<div class="agent-wake-item"><small class="mono">' + esc((e.at || "").slice(11, 16)) + "</small> <b>" + esc(wakeKindLabel(e.kind || "")) + "</b> " + esc(e.result || "") + "</div>"
   ).join("");
 }
 
@@ -343,7 +346,7 @@ export function paintAgentApprovals() {
     showEl(box, false);
     return;
   }
-  // El poll de 400 ms no puede borrar la casilla que la persona acaba de
+  // El sondeo del turno no puede borrar la casilla que la persona acaba de
   // marcar. Si las tarjetas no cambiaron, se dejan como están; si cambió
   // alguna, se reaplica lo marcado por id.
   const firma = JSON.stringify(lista.map((p) => [p.id, p.action, p.text, p.rule_pattern])) + "|" + (R.approvalArmed && R.approvalArmed.id || "");
@@ -572,22 +575,9 @@ export async function revokeAgentRule(id) {
 
 export async function addAgentFolder() {
   try {
-    let r;
-    try {
-      // El selector nativo de Windows bloquea la respuesta hasta que el usuario
-      // elige o cancela: un plazo de 40 s abortaba con el diálogo aún abierto y
-      // descartaba la carpeta. Acción guiada por el usuario: plazo largo.
-      r = await api("/api/agent/pick-folder", { method: "POST", timeout: LONG_ACTION_TIMEOUT_MS });
-    } catch (err) {
-      // Sin selector nativo (Linux) el borde responde 400: se ofrece escribir
-      // la ruta a mano y se manda en body.path, que el borde valida.
-      if (err.status !== 400) throw err;
-      const escrita = window.prompt(T("agent.folderManual"));
-      if (!escrita || !escrita.trim()) return;
-      r = await api("/api/agent/pick-folder", { method: "POST", body: JSON.stringify({ path: escrita.trim() }) });
-    }
-    if (!r.path) return;
-    if (!S.agentFolders.includes(r.path)) S.agentFolders.push(r.path);
+    const path = await pickFolderPath();
+    if (!path) return;
+    if (!S.agentFolders.includes(path)) S.agentFolders.push(path);
     if (S.agentFolders.length === 1) showEl($("#agent-folder-warn"), true);
     paintFolders();
   } catch (err) {
@@ -817,13 +807,23 @@ async function miniaturaImagen(blob) {
 // Las imágenes se reducen en la ventana antes de viajar: una foto de teléfono
 // de 8 MB no tiene por qué gastar el turno entero. El GIF se deja intacto para
 // no perder la animación.
-async function comprimirImagen(file) {
+export async function comprimirImagen(file) {
   const tipo = String(file.type || "").toLowerCase();
   if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(tipo)) {
     throw new Error(T("agent.imageType"));
   }
   if (tipo === "image/gif" || file.size <= 900 * 1024) return { blob: file, mime: tipo };
-  const mapa = await createImageBitmap(file);
+  if (typeof createImageBitmap !== "function") {
+    if (file.size <= AGENT_IMAGE_MAX) return { blob: file, mime: tipo };
+    throw new Error(T("agent.imageRead"));
+  }
+  let mapa;
+  try {
+    mapa = await createImageBitmap(file);
+  } catch {
+    if (file.size <= AGENT_IMAGE_MAX) return { blob: file, mime: tipo };
+    throw new Error(T("agent.imageRead"));
+  }
   const limite = 1600;
   const escala = Math.min(1, limite / Math.max(mapa.width, mapa.height));
   const ancho = Math.max(1, Math.round(mapa.width * escala));
@@ -1276,8 +1276,18 @@ export function agentAction(name) {
 
 // Los pasos de herramientas son de la última vuelta: los que llegaron desde que se
 // mandó el mensaje. Los de conversaciones anteriores no se muestran.
+// Antes de armar el HTML se compara una firma barata: si nada cambió (el caso
+// normal de cada sondeo) no se reconstruye el registro entero.
 export function paintAgentLog() {
   const a = S.agent;
+  const ultimo = a.messages.length ? a.messages[a.messages.length - 1] : null;
+  const firma = [
+    getLang(), a.conv_id, a.messages.length, a.steps.length, a.draft || "", a.running ? "1" : "0", a.last_error || "",
+    ultimo && ultimo.id, ultimo ? String(ultimo.content || "").length : -1,
+    S.agentSince, S.agentOpen.size, a.voice_tts_url ? "1" : "",
+  ].join("\u0001");
+  if (S.agentLogHtml && firma === S.agentLogSig) return;
+  S.agentLogSig = firma;
   const view = $("#agent-log");
   const atBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 48;
   const stepKinds = (s) => s.kind === "tool_call" || s.kind === "tool_result" || s.kind === "denied";

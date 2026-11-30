@@ -93,6 +93,7 @@ impl App {
         }
 
         let _guard = self.refresh_mu.lock().await;
+        let generacion = self.sesion_gen.load(Ordering::SeqCst);
         let token = self.fresh_token().await.inspect_err(|error| {
             // #77: el mismo trato que `client`: un rechazo al renovar no
             // puede dejar la ventana diciendo «conectada» cuando el cambio
@@ -139,6 +140,15 @@ impl App {
         self.detener_timbre();
         let viejo = {
             let mut estado = self.estado();
+            if estado.status == Status::LoggedOut
+                || !self.sesion_actual(generacion)
+                || !self.token_sigue_con(estado.token_efimero.as_ref(), &token)
+            {
+                drop(estado);
+                self.desactivar_conversaciones();
+                drop(client);
+                return Err(SessionError::LoggedOut);
+            }
             let viejo = estado.client.replace(client);
             estado.me = Some(me.clone());
             estado.status = Status::Ready;
@@ -183,7 +193,9 @@ impl App {
             // «conectada» (#77): mismo trato que el camino de boot.
             self.restore_failed(error);
         })?;
-        self.connect(&token).await?;
+        self.connect(&token).await.inspect_err(|error| {
+            self.restore_failed(error);
+        })?;
         self.estado().client.clone().ok_or(SessionError::LoggedOut)
     }
 
@@ -318,8 +330,8 @@ impl App {
     /// Cierra la sesión y borra el token. Las conversaciones se conservan en
     /// la carpeta de su cuenta y organización.
     pub fn logout(&self) -> Result<(), SessionError> {
-        self.detener_timbre();
         self.logout_en_memoria();
+        self.detener_timbre();
         self.login.clear_flow();
         self.store
             .clear()
@@ -348,10 +360,29 @@ impl App {
             return Ok(token);
         }
         match self.store.load() {
-            Ok(token) => Ok(token),
-            Err(orus_auth::Error::NoSession) => Err(SessionError::LoggedOut),
+            Ok(token) => {
+                self.estado().token_cache = Some(token.clone());
+                Ok(token)
+            }
+            Err(orus_auth::Error::NoSession) => {
+                self.estado().token_cache = None;
+                Err(SessionError::LoggedOut)
+            }
             Err(error) => Err(SessionError::StoreLeer(error.to_string())),
         }
+    }
+
+    pub(crate) fn cached_token(&self) -> Result<Token, SessionError> {
+        {
+            let estado = self.estado();
+            if let Some(token) = estado.token_efimero.clone() {
+                return Ok(token);
+            }
+            if let Some(token) = estado.token_cache.clone() {
+                return Ok(token);
+            }
+        }
+        self.load_token()
     }
 
     pub(crate) fn usar_token_efimero(&self, token: Token) {
@@ -376,9 +407,17 @@ impl App {
     /// `logout` es síncrono y no puede esperar `refresh_mu`: para no reponer un
     /// cliente revocado, `connect` comprueba que la sesión siga siendo la suya.
     fn sesion_sigue(&self, token: &Token) -> bool {
-        match self.load_token() {
+        let efimero = self.estado().token_efimero.clone();
+        self.token_sigue_con(efimero.as_ref(), token)
+    }
+
+    fn token_sigue_con(&self, efimero: Option<&Token>, token: &Token) -> bool {
+        if let Some(actual) = efimero {
+            return actual.access_token == token.access_token;
+        }
+        match self.store.load() {
             Ok(actual) => actual.access_token == token.access_token,
-            Err(SessionError::LoggedOut) => false,
+            Err(orus_auth::Error::NoSession) => false,
             Err(_) => true,
         }
     }
@@ -394,6 +433,16 @@ impl App {
             .is_ok_and(|actual| actual.access_token == token.access_token)
         {
             let _ = self.store.clear();
+        }
+        {
+            let mut estado = self.estado();
+            if estado
+                .token_cache
+                .as_ref()
+                .is_some_and(|actual| actual.access_token == token.access_token)
+            {
+                estado.token_cache = None;
+            }
         }
         self.limpiar_token_efimero_si_coincide(token);
     }
@@ -414,6 +463,7 @@ impl App {
                 "la sesión sigue activa, pero no se pudo guardar la renovación: {error}"
             ));
         } else {
+            self.estado().token_cache = Some(refreshed.clone());
             self.limpiar_token_efimero();
         }
         if !self.sesion_actual(generacion) {
@@ -547,10 +597,12 @@ impl App {
             estado.status = Status::LoggedOut;
             estado.last_error = "la sesión cambió mientras se conectaba".to_owned();
             estado.token_efimero = None;
+            estado.token_cache = None;
         }
     }
 
     pub(crate) async fn connect(&self, token: &Token) -> Result<(), SessionError> {
+        let generacion = self.sesion_gen.load(Ordering::SeqCst);
         self.estado().status = Status::Connecting;
         let settings = self.settings_snapshot();
         let endpoint = endpoint(&settings);
@@ -603,12 +655,23 @@ impl App {
                     // apuntando a la organización anterior (#125).
                     let client = if adoptar {
                         drop(client);
-                        let reabierto = self
+                        let reabierto = match self
                             .connector
                             .open(&endpoint, &token.access_token, &nuevo_slug)
-                            .await?;
-                        if self.status() == Status::LoggedOut || !self.sesion_sigue(token) {
+                            .await
+                        {
+                            Ok(reabierto) => reabierto,
+                            Err(error) => {
+                                self.set_failed(error.to_string());
+                                return Err(error);
+                            }
+                        };
+                        if self.status() == Status::LoggedOut
+                            || !self.sesion_actual(generacion)
+                            || !self.sesion_sigue(token)
+                        {
                             drop(reabierto);
+                            self.sesion_cerrada();
                             return Err(SessionError::LoggedOut);
                         }
                         reabierto
@@ -619,13 +682,18 @@ impl App {
                         self.set_failed(error.to_string());
                         return Err(error);
                     }
-                    if self.status() == Status::LoggedOut || !self.sesion_sigue(token) {
-                        self.desactivar_conversaciones();
-                        drop(client);
-                        return Err(SessionError::LoggedOut);
-                    }
                     let viejo = {
                         let mut estado = self.estado();
+                        if estado.status == Status::LoggedOut
+                            || !self.sesion_actual(generacion)
+                            || !self.token_sigue_con(estado.token_efimero.as_ref(), token)
+                        {
+                            drop(estado);
+                            self.desactivar_conversaciones();
+                            drop(client);
+                            self.sesion_cerrada();
+                            return Err(SessionError::LoggedOut);
+                        }
                         let viejo = estado.client.replace(client);
                         estado.me = Some(me);
                         estado.status = Status::Ready;
@@ -693,6 +761,7 @@ impl App {
         estado.status = Status::LoggedOut;
         estado.last_error.clear();
         estado.token_efimero = None;
+        estado.token_cache = None;
     }
 }
 
@@ -755,20 +824,18 @@ mod tests {
     use crate::{Connector, Refresh};
 
     #[test]
-    fn auth_no_se_reintenta() {
-        assert!(!reintentar_tras(&SessionError::Auth));
-    }
-
-    #[test]
-    fn reintentar_tras_clasifica() {
-        assert!(!reintentar_tras(&SessionError::LoggedOut));
-        assert!(!reintentar_tras(&SessionError::RefreshRejected));
-        assert!(!reintentar_tras(&SessionError::StoreLeer("x".to_owned())));
-        assert!(!reintentar_tras(&SessionError::Guardar("x".to_owned())));
-        assert!(!reintentar_tras(&SessionError::Conversaciones(
-            "x".to_owned()
-        )));
-        assert!(!reintentar_tras(&SessionError::Tool("x".to_owned())));
+    fn reintentar_tras_clasifica_los_errores() {
+        for error in [
+            SessionError::Auth,
+            SessionError::LoggedOut,
+            SessionError::RefreshRejected,
+            SessionError::StoreLeer("x".to_owned()),
+            SessionError::Guardar("x".to_owned()),
+            SessionError::Conversaciones("x".to_owned()),
+            SessionError::Tool("x".to_owned()),
+        ] {
+            assert!(!reintentar_tras(&error), "no se reintenta: {error:?}");
+        }
         assert!(reintentar_tras(&SessionError::Connect("x".to_owned())));
     }
 
@@ -785,60 +852,6 @@ mod tests {
 
         fn clear(&self) -> Result<(), orus_auth::Error> {
             Ok(())
-        }
-    }
-
-    /// Un servidor que ignora `x-org-slug` y responde con otra organización no
-    /// puede pisar la elección hecha en el selector (#117).
-    struct BackendOtraOrg;
-
-    #[async_trait]
-    impl Backend for BackendOtraOrg {
-        async fn me(&self) -> Result<Me, SessionError> {
-            Ok(Me {
-                organization: Org {
-                    slug: "org-a".to_owned(),
-                    ..Org::default()
-                },
-                ..Me::default()
-            })
-        }
-
-        async fn tasks(&self) -> Result<Vec<orus_org::Task>, SessionError> {
-            Ok(Vec::new())
-        }
-
-        async fn rooms(&self) -> Result<Vec<orus_org::Room>, SessionError> {
-            Ok(Vec::new())
-        }
-
-        async fn messages(&self, _: &str, _: i64, _: i64) -> Result<MessagesPage, SessionError> {
-            Ok(MessagesPage::default())
-        }
-
-        async fn send(&self, _: &str, _: &str, _: &str) -> Result<(), SessionError> {
-            Ok(())
-        }
-
-        async fn tool_specs(&self) -> Result<Vec<ToolSpec>, SessionError> {
-            Ok(Vec::new())
-        }
-
-        async fn call_tool(&self, _: &str, _: JsonObject) -> Result<String, SessionError> {
-            Ok(String::new())
-        }
-
-        async fn doorbell(&self) -> Result<orus_org::doorbell::Config, SessionError> {
-            Err(SessionError::NoDoorbell)
-        }
-    }
-
-    struct ConectorOtraOrg;
-
-    #[async_trait]
-    impl Connector for ConectorOtraOrg {
-        async fn open(&self, _: &str, _: &str, _: &str) -> Result<Arc<dyn Backend>, SessionError> {
-            Ok(Arc::new(BackendOtraOrg))
         }
     }
 
@@ -861,19 +874,8 @@ mod tests {
         }
     }
 
-    /// Un conector que nunca responde: la red no puede retener el candado de
-    /// refresco más allá del plazo de restauración (#150).
-    struct ConectorMudo;
-
-    #[async_trait]
-    impl Connector for ConectorMudo {
-        async fn open(&self, _: &str, _: &str, _: &str) -> Result<Arc<dyn Backend>, SessionError> {
-            std::future::pending::<()>().await;
-            Err(SessionError::Connect("no debería responder".to_owned()))
-        }
-    }
-
-    /// Un `Store` que otro proceso puede cerrar a mitad de la conexión.
+    /// Un `Store` que la conexión puede cerrar a mitad: reproduce el logout de
+    /// otro proceso (#150).
     #[derive(Clone)]
     struct StoreQueSeCierra(Arc<Mutex<Option<Token>>>);
 
@@ -895,17 +897,22 @@ mod tests {
         }
     }
 
-    /// `get_me` responde, pero para entonces el token de disco ya no está: es
-    /// el logout de otro proceso visto desde esta conexión (#150).
-    struct BackendQueCierra(StoreQueSeCierra);
+    /// `get_me` responde la organización indicada; con `store` también la
+    /// cierra, como el logout externo (#150).
+    struct BackendDePrueba {
+        me: Me,
+        store: Option<StoreQueSeCierra>,
+    }
 
     #[async_trait]
-    impl Backend for BackendQueCierra {
+    impl Backend for BackendDePrueba {
         async fn me(&self) -> Result<Me, SessionError> {
-            self.0
-                .clear()
-                .map_err(|error| SessionError::StoreLeer(error.to_string()))?;
-            Ok(Me::default())
+            if let Some(store) = &self.store {
+                store
+                    .clear()
+                    .map_err(|error| SessionError::StoreLeer(error.to_string()))?;
+            }
+            Ok(self.me.clone())
         }
 
         async fn tasks(&self) -> Result<Vec<orus_org::Task>, SessionError> {
@@ -937,12 +944,40 @@ mod tests {
         }
     }
 
-    struct ConectorQueCierra(StoreQueSeCierra);
+    struct ConectorDePrueba {
+        me: Me,
+        store: Option<StoreQueSeCierra>,
+    }
 
     #[async_trait]
-    impl Connector for ConectorQueCierra {
+    impl Connector for ConectorDePrueba {
         async fn open(&self, _: &str, _: &str, _: &str) -> Result<Arc<dyn Backend>, SessionError> {
-            Ok(Arc::new(BackendQueCierra(self.0.clone())))
+            Ok(Arc::new(BackendDePrueba {
+                me: self.me.clone(),
+                store: self.store.clone(),
+            }))
+        }
+    }
+
+    /// Un conector que nunca responde: la red no puede retener el candado de
+    /// refresco más allá del plazo (#150).
+    struct ConectorMudo;
+
+    #[async_trait]
+    impl Connector for ConectorMudo {
+        async fn open(&self, _: &str, _: &str, _: &str) -> Result<Arc<dyn Backend>, SessionError> {
+            std::future::pending::<()>().await;
+            Err(SessionError::Connect("no debería responder".to_owned()))
+        }
+    }
+
+    fn otra_org() -> Me {
+        Me {
+            organization: Org {
+                slug: "org-a".to_owned(),
+                ..Org::default()
+            },
+            ..Me::default()
         }
     }
 
@@ -995,20 +1030,21 @@ mod tests {
     }
 
     /// #150: si el token cambia bajo los pies de `get_me`, el intento no puede
-    /// dejar el estado en `Connecting`: `restore_failed` no escribe nada para
-    /// `LoggedOut` y el arranque se quedaba girando para siempre.
+    /// dejar el estado en `Connecting`: el arranque se quedaba girando.
     #[tokio::test]
     async fn un_token_que_cambia_a_mitad_deja_estado_terminal() {
         let store = StoreQueSeCierra(Arc::new(Mutex::new(Some(token_de_prueba()))));
         let app = App::new(
             Box::new(store.clone()),
             Settings::default(),
-            Arc::new(ConectorQueCierra(store.clone())),
+            Arc::new(ConectorDePrueba {
+                me: Me::default(),
+                store: Some(store.clone()),
+            }),
             Arc::new(SinRefresco),
         );
 
         let resultado = app.client().await;
-
         let fallo = match &resultado {
             Err(error) => error.to_string(),
             Ok(_) => "entregó un cliente".to_owned(),
@@ -1031,13 +1067,7 @@ mod tests {
 
     #[tokio::test]
     async fn org_fijada_no_es_pisada_por_la_adopcion_de_get_me() {
-        let token = Token {
-            access_token: "token-de-prueba".to_owned(),
-            refresh_token: String::new(),
-            token_type: "Bearer".to_owned(),
-            scope: String::new(),
-            expiry: sin_vencimiento(),
-        };
+        let token = token_de_prueba();
         let app = App::new(
             Box::new(StoreFijo(token.clone())),
             Settings {
@@ -1045,7 +1075,10 @@ mod tests {
                 org_fijada: true,
                 ..Settings::default()
             },
-            Arc::new(ConectorOtraOrg),
+            Arc::new(ConectorDePrueba {
+                me: otra_org(),
+                store: None,
+            }),
             Arc::new(SinRefresco),
         );
 
@@ -1054,12 +1087,90 @@ mod tests {
             matches!(conectado, Err(SessionError::Invalido(_))),
             "un get_me ajeno a la organización fijada se rechaza: {conectado:?}"
         );
-
         assert_eq!(
             app.settings_snapshot().org_slug,
             "org-b",
             "get_me no puede reemplazar la organización elegida"
         );
         assert!(app.settings_snapshot().org_fijada);
+    }
+
+    #[tokio::test]
+    async fn logout_concurrente_durante_connect_no_revive_la_sesion() {
+        let app_ref: Arc<Mutex<Option<App>>> = Arc::new(Mutex::new(None));
+        struct ConectorConLogout(Arc<Mutex<Option<App>>>);
+        #[async_trait]
+        impl Connector for ConectorConLogout {
+            async fn open(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<Arc<dyn Backend>, SessionError> {
+                if let Some(app) = crate::sync::lock(&self.0).as_ref() {
+                    let _ = app.logout();
+                }
+                Ok(Arc::new(BackendDePrueba {
+                    me: otra_org(),
+                    store: None,
+                }))
+            }
+        }
+        let token = token_de_prueba();
+        let app = App::new(
+            Box::new(StoreFijo(token.clone())),
+            Settings::default(),
+            Arc::new(ConectorConLogout(Arc::clone(&app_ref))),
+            Arc::new(SinRefresco),
+        );
+        *crate::sync::lock(&app_ref) = Some(app.clone());
+
+        let resultado = app.connect(&token).await;
+        assert!(
+            matches!(resultado, Err(SessionError::LoggedOut)),
+            "el connect concurrente con logout debe abortar: {resultado:?}"
+        );
+        assert_eq!(app.status(), Status::LoggedOut);
+        assert!(app.me().is_none());
+    }
+
+    #[tokio::test]
+    async fn fallo_al_reabrir_en_adopcion_deja_failed() {
+        struct ConectorFallaSegundaOrg(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl Connector for ConectorFallaSegundaOrg {
+            async fn open(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<Arc<dyn Backend>, SessionError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Arc::new(BackendDePrueba {
+                        me: otra_org(),
+                        store: None,
+                    }))
+                } else {
+                    Err(SessionError::Connect("falló reapertura".to_owned()))
+                }
+            }
+        }
+        let app = App::new(
+            Box::new(StoreFijo(token_de_prueba())),
+            Settings {
+                org_slug: "org-vieja".to_owned(),
+                org_fijada: false,
+                ..Settings::default()
+            },
+            Arc::new(ConectorFallaSegundaOrg(
+                std::sync::atomic::AtomicUsize::new(0),
+            )),
+            Arc::new(SinRefresco),
+        );
+        assert!(
+            matches!(app.client().await, Err(SessionError::Connect(_))),
+            "la reapertura fallida debe propagar error Connect"
+        );
+        assert_eq!(app.status(), Status::Failed);
     }
 }

@@ -45,14 +45,18 @@ pub fn argumentos(herramienta: &str, texto: &str, severidad: Severidad) -> Vec<S
     }
 }
 
-fn esta_en_path(nombre: &str) -> bool {
+pub(crate) fn esta_en_path(nombre: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|rutas| {
         std::env::split_paths(&rutas).any(|directorio| directorio.join(nombre).is_file())
     })
 }
 
+pub(crate) fn tiene_display() -> bool {
+    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 pub fn mostrar(texto: &str, severidad: Severidad) -> bool {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !tiene_display() {
         return false;
     }
     let elegida = primera_que_funciona(|nombre| {

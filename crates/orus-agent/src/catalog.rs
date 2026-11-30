@@ -224,13 +224,12 @@ mod tests {
 
     use axum::body::to_bytes;
     use axum::extract::Request;
-    use axum::http::{StatusCode, header};
-    use axum::response::{IntoResponse, Response};
     use orus_core::Message;
 
     use super::*;
     use crate::factory::nuevo_proveedor;
     use crate::openai::validar_base;
+    use crate::tests_soporte::{cabecera, con_json, servidor};
     use crate::types::{ChatRequest, Provider as _};
 
     const RESPUESTA_CHAT: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
@@ -246,55 +245,42 @@ mod tests {
         cuerpo: String,
     }
 
-    async fn servidor<H, Fut>(handler: H) -> String
-    where
-        H: Fn(Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Response> + Send + 'static,
-    {
-        let app = axum::Router::new().fallback(handler);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("el servidor de prueba debe escuchar");
-        let addr = listener.local_addr().expect("dirección del servidor");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
-    fn con_json(cuerpo: &str) -> Response {
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            cuerpo.to_owned(),
-        )
-            .into_response()
-    }
-
-    fn cabecera(headers: &axum::http::HeaderMap, nombre: &str) -> String {
-        headers
-            .get(nombre)
-            .and_then(|valor| valor.to_str().ok())
-            .unwrap_or("")
-            .to_owned()
-    }
-
-    /// El catálogo tiene que ser usable tal cual: ids únicos, nombres y
-    /// direcciones que pasan la misma validación que usa quien configura.
+    /// El catálogo tiene que ser usable tal cual: ids únicos, nombres,
+    /// direcciones que pasan la misma validación que usa quien configura,
+    /// `supported` calculado del protocolo y orden estable para la ventana.
     #[test]
-    fn integridad() {
+    fn integridad_y_orden_del_catalogo() {
         let mut vistos = HashSet::new();
-        for p in CATALOGO.iter().map(con_resultado) {
+        let lista = presets_de_proveedores();
+        assert_eq!(
+            lista.len(),
+            CATALOGO.len(),
+            "la lista tiene {} entradas, el catálogo {}",
+            lista.len(),
+            CATALOGO.len()
+        );
+        for (indice, p) in lista.iter().enumerate() {
             assert!(!p.id.is_empty(), "entrada sin id: {p:?}");
             assert!(!p.name.is_empty(), "entrada {:?} sin nombre", p.id);
             assert!(vistos.insert(p.id.clone()), "id repetido: {:?}", p.id);
             assert!(!p.protocol.is_empty(), "entrada {:?} sin protocolo", p.id);
             let implementado = esta_implementado(&p.protocol);
+            assert_eq!(
+                p.supported, implementado,
+                "{:?}: supported={}, el protocolo {:?} quiere {}",
+                p.id, p.supported, p.protocol, implementado
+            );
             if implementado {
                 assert!(
                     !p.base_url.is_empty(),
                     "entrada disponible {:?} sin dirección",
                     p.id
+                );
+                assert!(
+                    p.base_url.starts_with("https://"),
+                    "{:?}: {:?} no es https, y ahí viaja la clave",
+                    p.id,
+                    p.base_url
                 );
             }
             if !p.base_url.is_empty() {
@@ -329,40 +315,21 @@ mod tests {
                     p.reason
                 );
             }
+            if indice > 0 {
+                assert!(
+                    lista[indice - 1].name <= p.name,
+                    "{:?} viene antes que {:?}",
+                    lista[indice - 1].name,
+                    p.name
+                );
+            }
         }
     }
 
-    /// `supported` se calcula del protocolo, no de la entrada.
+    /// Las direcciones y protocolos que el contrato fija para los ids estables.
     #[test]
-    fn supported_sigue_al_protocolo() {
-        for p in presets_de_proveedores() {
-            let quiere = esta_implementado(&p.protocol);
-            assert_eq!(
-                p.supported, quiere,
-                "{:?}: supported={}, el protocolo {:?} quiere {}",
-                p.id, p.supported, p.protocol, quiere
-            );
-        }
-    }
-
-    #[test]
-    fn busca_por_id() {
-        let p = buscar_preset_proveedor("opencode-go").expect("no encontré opencode-go");
-        assert_eq!(
-            p.base_url, "https://opencode.ai/inference/go/openai/v1",
-            "base = {:?}, quería la de OpenCode Go",
-            p.base_url
-        );
-        assert!(p.supported, "opencode-go no sale disponible: {}", p.reason);
-        assert!(
-            buscar_preset_proveedor("no-existe").is_none(),
-            "un id que no existe no debe encontrarse"
-        );
-    }
-
-    #[test]
-    fn coincide_con_pi() {
-        let esperado = [
+    fn busca_por_id_y_direcciones_del_contrato() {
+        for (id, base) in [
             ("kimi-coding", "https://api.kimi.com/coding/v1"),
             ("opencode", "https://opencode.ai/inference/openai/v1"),
             ("opencode-go", "https://opencode.ai/inference/go/openai/v1"),
@@ -370,8 +337,9 @@ mod tests {
                 "qwen-token-plan-individual-cn",
                 "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
             ),
-        ];
-        for (id, base) in esperado {
+            ("openai", "https://api.openai.com/v1"),
+            ("xai", "https://api.x.ai/v1"),
+        ] {
             let p =
                 buscar_preset_proveedor(id).unwrap_or_else(|| panic!("falta {id} en el catálogo"));
             assert_eq!(
@@ -380,13 +348,22 @@ mod tests {
                 p.base_url
             );
             assert!(p.supported, "{id} no sale disponible: {}", p.reason);
+            assert_eq!(
+                p.protocol, PROTOCOLO_OPENAI_CHAT,
+                "{id} habla {:?}, quería {PROTOCOLO_OPENAI_CHAT:?}",
+                p.protocol
+            );
         }
+        assert!(
+            buscar_preset_proveedor("no-existe").is_none(),
+            "un id que no existe no debe encontrarse"
+        );
     }
 
     /// Cada proveedor disponible arma la petición en su ruta, con su clave y
-    /// sin rutas ni parámetros de más.
-    /// Acá la dirección del catálogo se cambia por
-    /// el servidor loopback, porque reqwest no permite sustituir el transporte.
+    /// sin rutas ni parámetros de más. Acá la dirección del catálogo se cambia
+    /// por el servidor loopback, porque reqwest no permite sustituir el
+    /// transporte.
     #[tokio::test]
     async fn soportado_arma_la_peticion() {
         for p in presets_de_proveedores().into_iter().filter(|p| p.supported) {
@@ -409,7 +386,7 @@ mod tests {
                     visto.x_api_key = cabecera(&partes.headers, "x-api-key");
                     visto.version = cabecera(&partes.headers, "anthropic-version");
                     visto.cuerpo = String::from_utf8_lossy(&datos).into_owned();
-                    con_json(respuesta)
+                    con_json(200, respuesta)
                 }
             })
             .await;
@@ -475,56 +452,6 @@ mod tests {
                     p.id, visto.autorizacion
                 );
             }
-        }
-    }
-
-    /// OpenAI y xAI hablan chat completions en la dirección del catálogo.
-    #[test]
-    fn ofrece_openai_y_xai() {
-        for id in ["openai", "xai"] {
-            let p =
-                buscar_preset_proveedor(id).unwrap_or_else(|| panic!("falta {id} en el catálogo"));
-            assert_eq!(
-                p.protocol, PROTOCOLO_OPENAI_CHAT,
-                "{id} habla {:?}, quería {PROTOCOLO_OPENAI_CHAT:?}",
-                p.protocol
-            );
-            assert!(p.supported, "{id} no sale disponible: {}", p.reason);
-        }
-    }
-
-    /// La lista que pinta la ventana va ordenada y sin perder entradas.
-    #[test]
-    fn ordenado() {
-        let lista = presets_de_proveedores();
-        assert_eq!(
-            lista.len(),
-            CATALOGO.len(),
-            "la lista tiene {} entradas, el catálogo {}",
-            lista.len(),
-            CATALOGO.len()
-        );
-        for i in 1..lista.len() {
-            assert!(
-                lista[i - 1].name <= lista[i].name,
-                "{:?} viene antes que {:?}",
-                lista[i - 1].name,
-                lista[i].name
-            );
-        }
-    }
-
-    /// Una entrada soportada manda la clave a https, nunca a una dirección sin
-    /// esquema.
-    #[test]
-    fn soportados_mandan_llave_a_sitio_seguro() {
-        for p in presets_de_proveedores().into_iter().filter(|p| p.supported) {
-            assert!(
-                p.base_url.starts_with("https://"),
-                "{:?}: {:?} no es https, y ahí viaja la clave",
-                p.id,
-                p.base_url
-            );
         }
     }
 }

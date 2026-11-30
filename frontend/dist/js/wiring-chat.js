@@ -3,7 +3,7 @@ import { $, $$, fold, toast } from "./dom.js";
 import { api } from "./api.js";
 import { S, R } from "./state.js";
 import { setView } from "./navegacion.js";
-import { sendMessage, attachChatFile, setReplyBar, renderMessages, renderNotes, persistNote, openNote, getSaveTimer, setSaveTimer, invalidarNota } from "./views/team.js";
+import { sendMessage, attachChatFile, setReplyBar, renderMessages, renderNotes, persistNote, openNote, getSaveTimer, setSaveTimer, invalidarNota, mostrarMensajesAnteriores } from "./views/team.js";
 import { loadGoals, loadActivity, loadDecisions, renderPanel, answerBlockReason } from "./views/work.js";
 import { openBrainCard, closeBrainCard } from "./views/brain.js";
 import { desarmarAprobacion, repaintApprovals } from "./views/agent.js";
@@ -64,6 +64,8 @@ document.addEventListener("click", (e) => {
 
 $("#room-reply-x") && ($("#room-reply-x").onclick = () => { R.replyTarget = null; setReplyBar(false); });
 document.addEventListener("click", (e) => {
+  const mas = e.target.closest("[data-msgs-mas]");
+  if (mas) { mostrarMensajesAnteriores(S.room); return; }
   const reply = e.target.closest("[data-reply]");
   if (reply) {
     R.replyTarget = reply.dataset.reply;
@@ -96,7 +98,12 @@ document.addEventListener("click", (e) => {
   }
 });
 
-$("#note-q").oninput = renderNotes;
+// El filtro de notas rehace la lista completa: se espera a que se deje de teclear.
+let noteTimer = null;
+$("#note-q").oninput = () => {
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(renderNotes, 150);
+};
 $("#note-new").onclick = () => {
   persistNote();
   openNote("n" + Date.now());

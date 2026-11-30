@@ -2,7 +2,7 @@
 import { T, getLang } from "../i18n.js";
 import { $, $$, esc, safeUrl, showEl, md, colorFor, initials, toast, fold } from "../dom.js";
 import { api, FILE_UPLOAD_TIMEOUT_MS, paginaDe } from "../api.js";
-import { S, R, cacheKey, knownPeople, personName, counts, roleLabel, avatarUrl, faceInner, invalidateTaskCache, clearSnapshot, loadSnapshot, saveSnapshot } from "../state.js";
+import { S, R, cacheKey, knownPeople, personName, counts, roleLabel, avatarUrl, faceInner, invalidateTaskCache, clearSnapshot, loadSnapshot, saveSnapshot, pintarDiferido } from "../state.js";
 import { slugActualOrganizacion, opcionesOrganizacion, estadoOrganizacion, firmaOrganizacion } from "../estados.mjs";
 import { agentHomeCard, approvalCard, agentWatch, loadAgent, paintAgentDocs, paintAgentImages, updateAgentSend } from "./agent.js";
 import { setReplyBar, stopChatPoll, startChatPoll, openRoom, getSaveTimer, setSaveTimer } from "./team.js";
@@ -23,11 +23,11 @@ const DAY = 86400000;
 // se apunta qué sección falló y el panel lo dice con un reintento.
 export function cargaFallo(clave, error) {
   S.cargasFallidas.add(clave);
-  if (S.me) render();
+  if (S.me) pintarDiferido(render);
 }
 
 export function cargaBien(clave) {
-  if (S.cargasFallidas.delete(clave) && S.me) render();
+  if (S.cargasFallidas.delete(clave) && S.me) pintarDiferido(render);
 }
 
 export async function loadActivity(force) {
@@ -45,7 +45,7 @@ export async function loadActivity(force) {
   cargaBien("activity");
   S.activity = data.events || [];
   S.activityAt = Date.now();
-  if (S.me) render();
+  if (S.me) pintarDiferido(render);
 }
 
 export async function loadDecisions(force) {
@@ -63,7 +63,7 @@ export async function loadDecisions(force) {
   cargaBien("decisions");
   S.decisions = data.decisions || [];
   S.decisionsAt = Date.now();
-  if (S.me) render();
+  if (S.me) pintarDiferido(render);
 }
 
 export async function loadTeam(force) {
@@ -75,7 +75,7 @@ export async function loadTeam(force) {
   } catch (err) {
     if (generacion !== R.meGeneracion) return;
     S.teamsError = err.message;
-    if (S.me) render();
+    if (S.me) pintarDiferido(render);
     return;
   }
   if (generacion !== R.meGeneracion) return;
@@ -83,7 +83,7 @@ export async function loadTeam(force) {
   S.teams = data.teams || [];
   S.teamsAt = Date.now();
   saveSnapshot();
-  if (S.me) render();
+  if (S.me) pintarDiferido(render);
 }
 
 export async function loadPeriods(force) {
@@ -95,7 +95,7 @@ export async function loadPeriods(force) {
   S.periods = data.periods || [];
   S.periodsAt = Date.now();
   saveSnapshot();
-  if (S.me) render();
+  if (S.me) pintarDiferido(render);
 }
 
 export async function loadTrack(force) {
@@ -116,7 +116,7 @@ export async function loadTrack(force) {
   loadDecisions(force);
   loadTeam(force);
   saveSnapshot();
-  if (S.me) render();
+  if (S.me) pintarDiferido(render);
 }
 
 // Las metas tardan segundos en el servidor. Se piden aparte para que el resto
@@ -139,7 +139,7 @@ export async function loadGoals(force) {
   S.goals = data.goals || [];
   R.goalsAt = Date.now();
   saveSnapshot();
-  render();
+  pintarDiferido(render);
 }
 
 
@@ -269,7 +269,7 @@ export async function seleccionarOrg(slug) {
       entradaSala.value = "";
       entradaSala.dispatchEvent(new Event("input", { bubbles: true }));
     }
-    S.agent = null; S.convs = null; S.agentSince = 0; S.agentOpen = new Set(); S.agentLogHtml = "";
+    S.agent = null; S.convs = null; S.agentSince = 0; S.agentOpen = new Set(); S.agentLogHtml = ""; S.agentLogSig = "";
     // Los adjuntos y el borrador del cerebro anterior no pueden viajar al de
     // la org nueva: sin esto «Enviar» sigue habilitado y manda el archivo de
     // A al cerebro de B (#125). Se invalida también la carga en vuelo para
@@ -370,12 +370,12 @@ function goalCard(g) {
     "</div></button>";
 }
 
-function feedItem(e) {
+function feedItem(e, gente) {
   const icons = { decision_recorded: "i-flag", goal_created: "i-target", task_status_changed: "i-tasks", context_updated: "i-clock" };
   const cls = { decision_recorded: "decision", goal_created: "goal", task_status_changed: "task", context_updated: "context" };
   const ic = icons[e.type] || "i-bell";
   const who = e.actor_name || "";
-  const actor = knownPeople().get(e.user_id || e.actor_id || "");
+  const actor = gente.get(e.user_id || e.actor_id || "");
   const faceUrl = avatarUrl(actor);
   const face = actor
     ? '<div class="feed-ic face" style="background:' + colorFor(actor.name) + '">' + esc(initials(actor.name)) +
@@ -394,7 +394,10 @@ function feedItem(e) {
 function feedBlock(events, limit) {
   const list = (events || []).slice(0, limit || 8);
   if (!list.length) return '<p class="small-muted">' + esc(T("panel.noActivity")) + "</p>";
-  return '<div class="feed">' + list.map(feedItem).join("") + "</div>";
+  // Una sola vez por bloque: armar el mapa de gente dentro de cada evento
+  // repetía el mismo recorrido de equipos y salas por cada fila.
+  const gente = knownPeople();
+  return '<div class="feed">' + list.map((e) => feedItem(e, gente)).join("") + "</div>";
 }
 
 function decisionBlock(items, limit) {

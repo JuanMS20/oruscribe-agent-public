@@ -88,14 +88,14 @@ struct Despertar {
 #[async_trait::async_trait]
 impl WakeTrigger for Despertar {
     async fn despertar(&self, event: DoorbellEvent) {
+        // El ajuste puede cambiar mientras la app está abierta; se lee del
+        // archivo local fuera del candado async, sin ninguna llamada al servidor.
+        let ajustes = orus_config::load().agent;
         let encolado = {
             let mut policy = self.policy.lock().await;
             // Tras un logout el agente sube su generación y cancela el turno en
             // vuelo, cuyo cierre no llega. Alinear antes evita el `active` colgado.
             policy.alinear_generacion(self.agente.generation());
-            // El ajuste puede cambiar mientras la app está abierta; se lee del
-            // archivo local, sin ninguna llamada al servidor.
-            let ajustes = orus_config::load().agent;
             policy.enabled = ajustes.wake_enabled;
             policy.per_minute = u32::try_from(ajustes.wake_per_minute).unwrap_or(0);
             policy.per_day = u32::try_from(ajustes.wake_per_day).unwrap_or(0);

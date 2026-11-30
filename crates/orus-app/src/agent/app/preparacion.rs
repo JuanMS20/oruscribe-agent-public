@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use orus_agent::{CloudBrain, TokenFn, Tool};
-use orus_harness::Toolset;
 
 use crate::sesion::{App, SessionError};
 
@@ -154,14 +153,7 @@ impl App {
                 clave: String::new(),
                 proveedor: None,
                 programas: cfg.programs,
-                toolset: Toolset::Pi,
                 max_steps: if tiene_carpetas { 40 } else { 0 },
-                no_agents_md: false,
-                no_skills: false,
-                yes: false,
-                allow_exec: false,
-                es_tty: false,
-                memoria: None,
                 org_tools: Vec::new(),
                 org_note: String::new(),
                 window_tokens: cfg.window_tokens,
@@ -205,14 +197,7 @@ impl App {
             clave,
             proveedor: None,
             programas: cfg.programs,
-            toolset: Toolset::Pi,
             max_steps: 40,
-            no_agents_md: false,
-            no_skills: false,
-            yes: false,
-            allow_exec: false,
-            es_tty: false,
-            memoria: None,
             org_tools: Vec::new(),
             org_note: String::new(),
             window_tokens: cfg.window_tokens,

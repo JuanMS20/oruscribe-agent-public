@@ -122,17 +122,21 @@ pub async fn download_con(
             break;
         };
         let espacio = LIMITE_DESCARGA.saturating_sub(escritos as usize);
-        if espacio == 0 {
-            break;
+        if espacio == 0 || fragmento.len() > espacio {
+            drop(archivo);
+            let _ = fs::remove_file(dest);
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "la actualización supera el tamaño máximo permitido",
+            )));
         }
-        let trozo = &fragmento[..fragmento.len().min(espacio)];
-        if let Err(error) = archivo.write_all(trozo) {
+        if let Err(error) = archivo.write_all(&fragmento) {
             drop(archivo);
             let _ = fs::remove_file(dest);
             return Err(Error::Io(error));
         }
-        hash.update(trozo);
-        escritos += trozo.len() as u64;
+        hash.update(&fragmento);
+        escritos += fragmento.len() as u64;
         on_bytes(escritos, total);
     }
     drop(archivo);
@@ -182,13 +186,11 @@ mod tests {
         let sha = "a".repeat(64);
 
         let tarea = tokio::spawn(async move { download(&http, &url, &sha, &dest).await });
-        std::thread::sleep(Duration::from_secs(2));
-        assert!(
-            tarea.is_finished(),
-            "la descarga sigue colgada después de 2 s contra un servidor mudo"
-        );
-        let error = tarea
+        // Sin dormir 2 s: se espera al evento con el mismo plazo que antes.
+        let resultado = tokio::time::timeout(Duration::from_secs(2), tarea)
             .await
+            .expect("la descarga sigue colgada después de 2 s contra un servidor mudo");
+        let error = resultado
             .expect("la tarea de descarga murió")
             .expect_err("un servidor colgado tiene que dar error");
         assert!(

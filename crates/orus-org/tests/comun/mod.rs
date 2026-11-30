@@ -8,9 +8,13 @@
 //! tests de estos binarios se serializan con [`GUARDA_PATH`].
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+
+use orus_org::{JsonObject, OrgError, Result, ToolCaller};
+use serde_json::Value;
 
 /// Serializa los tests que cambian el PATH del proceso de test.
 pub static GUARDA_PATH: Mutex<()> = Mutex::new(());
@@ -136,4 +140,101 @@ pub fn registros(n: usize) -> Vec<u8> {
         ));
     }
     raw.into_bytes()
+}
+
+/// Toma la guarda del PATH y deja el git falso primero en este proceso.
+pub fn git_falso() -> std::sync::MutexGuard<'static, ()> {
+    let guarda = GUARDA_PATH.lock().expect("guarda del PATH");
+    usar_git_falso();
+    guarda
+}
+
+// ---------------------------------------------------------------------------
+// ToolCaller falso
+// ---------------------------------------------------------------------------
+
+/// Respuesta guionada del [`ToolCaller`] falso.
+#[derive(Debug)]
+pub enum Answer {
+    Text(String),
+    Error(String),
+}
+
+/// `ToolCaller` falso: gasta las respuestas guionadas y graba cada llamada.
+///
+/// Lo que se prueba en estos binarios es la herramienta y los argumentos que
+/// arma el port, así que no hace falta un servidor MCP real.
+pub struct Fake {
+    answers: Mutex<VecDeque<Answer>>,
+    calls: Mutex<Vec<(String, JsonObject)>>,
+}
+
+impl Fake {
+    pub fn with(answers: Vec<Answer>) -> Self {
+        Self {
+            answers: Mutex::new(answers.into()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn texto(respuestas: &[&str]) -> Self {
+        Self::with(
+            respuestas
+                .iter()
+                .map(|respuesta| Answer::Text((*respuesta).to_owned()))
+                .collect(),
+        )
+    }
+
+    pub fn errores(textos: &[&str]) -> Self {
+        Self::with(
+            textos
+                .iter()
+                .map(|texto| Answer::Error((*texto).to_owned()))
+                .collect(),
+        )
+    }
+
+    pub fn calls(&self) -> Vec<(String, JsonObject)> {
+        self.calls.lock().expect("mutex de llamadas").clone()
+    }
+}
+
+impl ToolCaller for Fake {
+    async fn call(&self, name: &str, args: JsonObject) -> Result<String> {
+        let name = name.to_owned();
+        self.calls
+            .lock()
+            .expect("mutex de llamadas")
+            .push((name.clone(), args));
+        match self
+            .answers
+            .lock()
+            .expect("mutex de respuestas")
+            .pop_front()
+        {
+            Some(Answer::Text(texto)) => Ok(texto),
+            Some(Answer::Error(message)) => Err(OrgError::Tool {
+                tool: name,
+                message,
+            }),
+            None => Err(OrgError::Tool {
+                tool: name,
+                message: "sin respuesta guionada".to_owned(),
+            }),
+        }
+    }
+}
+
+/// Compara la secuencia completa de llamadas con la que manda el contrato.
+pub fn assert_llamadas(calls: &[(String, JsonObject)], esperadas: &[(&str, Value)]) {
+    let reales: Vec<(String, Value)> = calls
+        .iter()
+        .map(|(tool, args)| (tool.clone(), Value::Object(args.clone())))
+        .collect();
+    let esperadas: Vec<(String, Value)> = esperadas
+        .iter()
+        .map(|(tool, args)| ((*tool).to_owned(), args.clone()))
+        .collect();
+    assert_eq!(reales, esperadas);
 }

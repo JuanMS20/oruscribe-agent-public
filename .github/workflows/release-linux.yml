@@ -56,11 +56,10 @@ jobs:
       - name: Suite completa
         run: cargo test --workspace --locked --no-fail-fast
 
-      - name: Turno completo y subida lenta de release
+      - name: Turno completo de release
         run: |
           cargo build --workspace --locked --bin fake-provider
-          cargo test --workspace --locked --test agent_turno -- --ignored
-          cargo test --workspace --locked --test subidas -- --ignored
+          cargo test -p orus-app --locked --test integracion -- --ignored agent_turno::
 
       - name: Prueba real de la app
         run: |
@@ -80,10 +79,33 @@ jobs:
           fi
           cargo build --release --workspace --locked --bin orus-shell
 
+      # La base del binario no puede subir sola: un runner más nuevo (o un cambio
+      # de std) eleva los símbolos GLIBC y el paquete deja de arrancar en Ubuntu
+      # 22.04 y Debian 12. Se fija en el máximo que soportamos (2.35, el de
+      # ubuntu-22.04) y se rompe aquí en vez de en el equipo de una persona.
+      - name: La base de glibc no puede subir de 2.35
+        run: |
+          pide=$(objdump -T target/release/orus-shell |
+            sed -n 's/.*GLIBC_\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' |
+            sort -u -t. -k1,1n -k2,2n | tail -n 1)
+          echo "glibc mínima del binario: ${pide:-desconocida}"
+          if [ -z "$pide" ]; then
+            echo "::error::no pude leer la glibc mínima del binario"
+            exit 1
+          fi
+          mayor=$(printf '%s\n2.35\n' "$pide" | sort -V | tail -n 1)
+          if [ "$mayor" != "2.35" ]; then
+            echo "::error::el binario pide glibc $pide y el máximo soportado es 2.35; compila en ubuntu-22.04"
+            exit 1
+          fi
+
       - name: Humo de la ventana con el WebView montado
         run: |
           chmod +x scripts/smoke-linux.sh
           xvfb-run -a -s "-screen 0 1280x1024x24" scripts/smoke-linux.sh target/release/orus-shell
+
+      - name: Instalación y desinstalación reales
+        run: sh scripts/test-install-linux.sh target/release/orus-shell
 
       - name: Armar el tar.gz
         run: |

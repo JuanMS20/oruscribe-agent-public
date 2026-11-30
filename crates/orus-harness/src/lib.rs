@@ -15,17 +15,13 @@ mod prompt;
 mod turno;
 
 pub use motor::correr_turno_real;
-pub use turno::{Toolset, Turno};
+pub use turno::Turno;
 
 use std::sync::Arc;
 
 use orus_agent::{CancelToken, Risk, ToolError};
 use orus_core::Event;
 use orus_tools::journal;
-
-/// El aviso del `start` cuando no hay sesión de Oruscribe. Es el texto que se muestra
-/// cuando falta la sesión.
-pub const ORG_NOTE_SIN_SESION: &str = "sin sesión de Oruscribe; uso solo las herramientas locales. Abre la app e inicia sesión para usar tareas, chat y metas.";
 
 /// Aprobación externa de una herramienta con su riesgo. La ventana la usa como
 /// único `Approve`; `None` es una herramienta sin

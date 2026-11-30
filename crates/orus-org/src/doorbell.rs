@@ -259,12 +259,20 @@ impl Shared {
             return Ok(());
         }
         let mut sink = self.sink.lock().await;
-        sink.send(Message::Close(Some(CloseFrame {
-            code: CloseCode::Normal,
-            reason: "adios".into(),
-        })))
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            sink.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "adios".into(),
+            }))),
+        )
         .await
-        .map_err(|error| DoorbellError::Write(error.to_string()))
+        {
+            Ok(res) => res.map_err(|error| DoorbellError::Write(error.to_string())),
+            Err(_) => Err(DoorbellError::Write(
+                "tiempo agotado cerrando el timbre".to_owned(),
+            )),
+        }
     }
 }
 

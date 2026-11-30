@@ -26,15 +26,12 @@ const UNIX_EXE: &str = "oruscribe-agente";
 pub enum Platform {
     Windows,
     Linux,
-    Macos,
 }
 
 impl Platform {
     fn current() -> Self {
         if cfg!(windows) {
             Self::Windows
-        } else if cfg!(target_os = "macos") {
-            Self::Macos
         } else {
             Self::Linux
         }
@@ -76,7 +73,7 @@ impl Rutas {
         }
         let dir = match self.platform {
             Platform::Windows => self.base.join(WINDOWS_PROGRAMS_DIR).join(WINDOWS_APP_DIR),
-            Platform::Linux | Platform::Macos => self.base.join(UNIX_APP_DIR),
+            Platform::Linux => self.base.join(UNIX_APP_DIR),
         };
         // `Path::join` no limpia: la limpieza léxica se hace aparte y no toca el
         // disco.
@@ -110,13 +107,23 @@ impl Rutas {
     /// Dice si el proceso que corre es la copia instalada.
     ///
     /// Windows compara sin distinguir mayúsculas. Linux suma
-    /// `/usr` y `/opt`, que es donde deja el binario un paquete del sistema
+    /// `/usr`, `/opt`, `$ORUSCRIBE_PREFIX/bin` y `~/.local/bin`.
     pub fn running_from_install(&self, current_exe: &Path) -> bool {
         let casa = env_non_empty("HOME").map(PathBuf::from);
-        self.running_from_install_con_casa(current_exe, casa.as_deref())
+        let prefix = env_non_empty("ORUSCRIBE_PREFIX").map(PathBuf::from);
+        self.running_from_install_con_entorno(current_exe, casa.as_deref(), prefix.as_deref())
     }
 
     pub fn running_from_install_con_casa(&self, current_exe: &Path, casa: Option<&Path>) -> bool {
+        self.running_from_install_con_entorno(current_exe, casa, None)
+    }
+
+    pub fn running_from_install_con_entorno(
+        &self,
+        current_exe: &Path,
+        casa: Option<&Path>,
+        prefix: Option<&Path>,
+    ) -> bool {
         let want = self.exe();
         if want.as_os_str().is_empty() {
             return true;
@@ -133,13 +140,19 @@ impl Rutas {
                 actual.to_string_lossy().to_lowercase()
                     == installed.to_string_lossy().to_lowercase()
             }
-            Platform::Linux | Platform::Macos => {
+            Platform::Linux => {
                 if actual == installed || below(&actual, "/usr") || below(&actual, "/opt") {
                     return true;
                 }
-                if self.platform == Platform::Linux
-                    && let Some(casa) = casa
+                if let Some(prefix) = prefix.filter(|ruta| !ruta.as_os_str().is_empty())
+                    && let Some(prefix_abs) = absolute(self.platform, prefix)
                 {
+                    let instalado_prefix = clean_path(&prefix_abs.join("bin").join(UNIX_EXE));
+                    if actual == instalado_prefix {
+                        return true;
+                    }
+                }
+                if let Some(casa) = casa {
                     let instalador = clean_path(&casa.join(".local").join("bin").join(UNIX_EXE));
                     return actual == instalador;
                 }
@@ -157,7 +170,7 @@ impl Rutas {
 fn exe_name(platform: Platform) -> &'static str {
     match platform {
         Platform::Windows => WINDOWS_EXE,
-        Platform::Linux | Platform::Macos => UNIX_EXE,
+        Platform::Linux => UNIX_EXE,
     }
 }
 
@@ -166,7 +179,7 @@ fn system_base(platform: Platform) -> PathBuf {
         Platform::Windows => env_non_empty("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_default(),
-        Platform::Linux | Platform::Macos => env_non_empty("XDG_DATA_HOME")
+        Platform::Linux => env_non_empty("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| {
                 env_non_empty("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))

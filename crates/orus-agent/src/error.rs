@@ -203,38 +203,39 @@ mod tests {
         }
     }
 
-    /// Clasificación.
+    /// Clasificación y texto exacto: lo que se reintenta y lo que no.
     #[test]
-    fn error_transitorio() {
-        for status in [429u16, 500, 503] {
-            assert!(
-                proveedor(status).is_transient(),
-                "{status} debe reintentarse"
-            );
+    fn clasifica_y_muestra_los_errores() {
+        for (nombre, error, transitorio) in [
+            ("429", proveedor(429), true),
+            ("500", proveedor(500), true),
+            ("503", proveedor(503), true),
+            ("400", proveedor(400), false),
+            ("401", proveedor(401), false),
+            (
+                "cancelado",
+                con_fuente(io::ErrorKind::Interrupted, "cancelado"),
+                false,
+            ),
+            (
+                "vencido",
+                con_fuente(io::ErrorKind::TimedOut, "vencido"),
+                false,
+            ),
+            (
+                "EOF",
+                con_fuente(io::ErrorKind::UnexpectedEof, "cortado"),
+                true,
+            ),
+            (
+                "red",
+                con_fuente(io::ErrorKind::ConnectionReset, "red"),
+                true,
+            ),
+        ] {
+            assert_eq!(error.is_transient(), transitorio, "{nombre}");
         }
-        assert!(!proveedor(400).is_transient(), "400 no se reintenta");
-        assert!(!proveedor(401).is_transient(), "401 no se reintenta");
-        assert!(
-            !con_fuente(io::ErrorKind::Interrupted, "cancelado").is_transient(),
-            "cancelado no se reintenta"
-        );
-        assert!(
-            !con_fuente(io::ErrorKind::TimedOut, "vencido").is_transient(),
-            "deadline no se reintenta"
-        );
-        assert!(
-            con_fuente(io::ErrorKind::UnexpectedEof, "cortado").is_transient(),
-            "EOF se reintenta"
-        );
-        assert!(
-            con_fuente(io::ErrorKind::ConnectionReset, "red").is_transient(),
-            "un fallo de red se reintenta"
-        );
-    }
 
-    /// El texto exacto.
-    #[test]
-    fn mensaje_del_error() {
         assert_eq!(
             proveedor(400).to_string(),
             "el proveedor respondió 400: cuerpo"
@@ -246,17 +247,13 @@ mod tests {
     }
 
     /// Un error local se muestra tal cual y nunca se reintenta: no hay red que
-    /// esperar.
+    /// esperar. El coste sale de la fórmula de tokens.
     #[test]
-    fn error_local_se_muestra_tal_cual() {
+    fn error_local_y_costo_estimado() {
         let error = ProviderError::local("la dirección del proveedor no es válida");
         assert_eq!(error.to_string(), "la dirección del proveedor no es válida");
         assert!(!error.is_transient());
-    }
 
-    /// Fórmula.
-    #[test]
-    fn costo_estimado() {
         // El nombre del test tapa el de la función; se llama por ruta completa.
         assert_eq!(super::costo_estimado(1_000_000, 500_000, 0.0, 0.0), 0.0);
         assert_eq!(super::costo_estimado(1_000_000, 500_000, 3.0, 6.0), 6.0);

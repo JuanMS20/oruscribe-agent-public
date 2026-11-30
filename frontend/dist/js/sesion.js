@@ -61,7 +61,7 @@ export async function boot() {
   try { S.myContext = JSON.parse(localStorage.getItem("myFocus") || "null"); } catch { S.myContext = null; }
   let st = null;
   try { st = await api("/api/state"); } catch { st = null; }
-  if (st && st.status === "ready") { S.me = st.me; enterApp(); return; }
+  if (st && st.status === "ready") { S.me = st.me; enterApp(st); return; }
   if (st && st.status === "connecting" && !st.flow) { pollRestore(); return; }
   if (st && st.status === "connecting") {
     showScreen("login");
@@ -147,7 +147,7 @@ export function noteError(msg) {
   el.style.display = msg ? "block" : "none";
 }
 
-export async function enterApp() {
+export async function enterApp(estadoPrevio) {
   R.connOn = true;
   try { localStorage.setItem("huboSesion", "1"); } catch { /* sin almacenamiento: no se recuerda */ }
   loadSnapshot();
@@ -156,11 +156,12 @@ export async function enterApp() {
   hideIntro();
   startLive();
   startChatPoll();
-  await loadSetup();
-  await loadSettings();
+  // Setup y ajustes son independientes: en paralelo el arranque deja de sumar
+  // dos viajes en serie antes de pedir los datos.
+  await Promise.all([loadSetup(), loadSettings()]);
   maybeAskAutostart();
   maybeAutoUpdate();
-  await refreshAll();
+  await refreshAll(estadoPrevio);
   // Al arrancar no hay sala abierta y refreshAll solo pide listas: el panel de
   // mensajes se queda con el estado vacío hasta que la persona hace clic. Abrir
   // la primera deja el chat lleno desde el inicio, sin marcarla como leída para
@@ -188,7 +189,7 @@ export function limpiarSesionLocal() {
   S.digest = null; S.capture = { folder: "", since: "", scanning: false, checked: {} }; S.myContext = null;
   R.goalsAt = 0; S.activityAt = 0; S.decisionsAt = 0; S.teamsAt = 0; S.trackAt = 0; S.periodsAt = 0;
   R.replyTarget = null; setReplyBar(false);
-  S.agent = null; S.convs = null; S.agentLogHtml = ""; S.agentFolders = []; S.agentDocs = []; S.agentImages = []; S.agentEdit = false; S.agentSetupShown = false; S.agentFormReady = false; S.agentSince = 0; S.agentOpen = new Set(); S.settings = null;
+  S.agent = null; S.convs = null; S.agentLogHtml = ""; S.agentLogSig = ""; S.agentFolders = []; S.agentDocs = []; S.agentImages = []; S.agentEdit = false; S.agentSetupShown = false; S.agentFormReady = false; S.agentSince = 0; S.agentOpen = new Set(); S.settings = null;
   S.view = "panel"; S.track = { tab: "kanban", status: "", q: "", member: "", from: "", to: "" };
   S.alertFilter = "all"; S.taskFilter = "open"; S.taskQuery = ""; S.goalDetail = null; S.decisionQuery = ""; S.mentionFilter = "all"; S.periodFilter = "";
   $$(".view").forEach((v) => v.classList.toggle("on", v.id === "v-panel"));

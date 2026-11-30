@@ -154,8 +154,11 @@ impl Tienda {
     fn guardar(&self) -> Result<(), String> {
         let carpeta = orus_config::data_dir();
         crear_carpeta(&carpeta)?;
+        self.guardar_en(&ruta_notas())
+    }
+
+    fn guardar_en(&self, destino: &Path) -> Result<(), String> {
         let datos = serde_json::to_vec_pretty(&self.notas).map_err(|error| error.to_string())?;
-        let destino = ruta_notas();
         let mut temporal = destino.as_os_str().to_os_string();
         temporal.push(format!(
             ".tmp-{}-{}",
@@ -163,8 +166,15 @@ impl Tienda {
             CONTADOR_TEMPORAL.fetch_add(1, Ordering::Relaxed)
         ));
         let temporal = PathBuf::from(temporal);
-        escribir_privado(&temporal, &datos)?;
-        std::fs::rename(&temporal, &destino).map_err(|error| error.to_string())
+        if let Err(error) = escribir_privado(&temporal, &datos) {
+            let _ = std::fs::remove_file(&temporal);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&temporal, destino) {
+            let _ = std::fs::remove_file(&temporal);
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -219,6 +229,7 @@ fn guardar_nota(owner: &str, entrada: EntradaNota) -> Result<Nota, String> {
     let mut tienda = tienda();
     con_candado(|| {
         tienda.cargar(owner)?;
+        let snapshot = tienda.notas.clone();
         let nota = Nota {
             id: entrada.id,
             title: entrada.title,
@@ -230,7 +241,10 @@ fn guardar_nota(owner: &str, entrada: EntradaNota) -> Result<Nota, String> {
             Some(actual) => *actual = nota.clone(),
             None => lista.push(nota.clone()),
         }
-        tienda.guardar()?;
+        if let Err(error) = tienda.guardar() {
+            tienda.notas = snapshot;
+            return Err(error);
+        }
         Ok(nota)
     })
 }
@@ -244,10 +258,15 @@ fn borrar_nota(owner: &str, id: &str) -> Result<(), String> {
     let mut tienda = tienda();
     con_candado(|| {
         tienda.cargar(owner)?;
+        let snapshot = tienda.notas.clone();
         if let Some(lista) = tienda.notas.get_mut(owner) {
             lista.retain(|nota| nota.id != id);
         }
-        tienda.guardar()
+        if let Err(error) = tienda.guardar() {
+            tienda.notas = snapshot;
+            return Err(error);
+        }
+        Ok(())
     })
 }
 
@@ -463,5 +482,35 @@ mod tests {
             libre.load(Ordering::SeqCst),
             "el IO de notas bloqueó el worker async"
         );
+    }
+
+    #[test]
+    fn guardar_fallido_limpia_temporal_y_no_ensucia_cache_en_memoria() {
+        let dir = tempfile::tempdir().expect("carpeta temporal");
+        let destino = dir.path().join("notes.json");
+        // Colocar una carpeta con el nombre `notes.json` fuerza que `rename` falle.
+        std::fs::create_dir_all(&destino).expect("carpeta notes.json");
+
+        let mut store = Tienda::default();
+        store.notas.insert(
+            "user-1".to_owned(),
+            vec![Nota {
+                id: "n1".to_owned(),
+                title: "título".to_owned(),
+                body: "cuerpo".to_owned(),
+                updated_at: Utc::now(),
+            }],
+        );
+        let err = store
+            .guardar_en(&destino)
+            .expect_err("rename sobre carpeta debe fallar");
+        assert!(!err.is_empty());
+
+        let sobrantes: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(sobrantes.is_empty(), "dejó temporales: {sobrantes:?}");
     }
 }

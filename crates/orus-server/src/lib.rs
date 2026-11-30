@@ -148,10 +148,13 @@ pub fn api_con_apertura(
     let datos = orus_config::data_dir();
     let store = orus_auth::new_store(&datos);
     let ajustes = orus_config::load();
-    let refresco = orus_app::OrgRefresh::new(ajustes.client_id.clone())?;
+    let refresco = orus_app::OrgRefresh::new(ajustes.client_id.clone());
 
     let hub = Arc::new(orus_api::events::Hub::new());
-    let watch = Arc::new(orus_app::Watch::new(timbre::conector_real()));
+    let telemetria = orus_app::Telemetry::from_env(ajustes.telemetry_on());
+    let watch = Arc::new(
+        orus_app::Watch::new(timbre::conector_real()).with_telemetry(Arc::clone(&telemetria)),
+    );
     let mut politica = orus_app::WakePolicy::new(Arc::new(orus_app::RelojLocal));
     politica.enabled = ajustes.agent.wake_enabled;
     let politica = Arc::new(tokio::sync::Mutex::new(politica));
@@ -167,7 +170,7 @@ pub fn api_con_apertura(
             Arc::new(orus_app::HarnessRunner::new(Arc::clone(&aprobaciones))),
         )
         .with_on_finish(timbre.al_terminar())
-        .with_telemetry(orus_app::Telemetry::compartida()),
+        .with_telemetry(Arc::clone(&telemetria)),
     );
 
     let app = orus_app::App::new(
@@ -180,7 +183,8 @@ pub fn api_con_apertura(
     .with_secrets(Arc::new(orus_app::AgentSecrets::new()))
     .with_agent(Arc::clone(&agente))
     .with_wake_log(timbre.registro())
-    .with_watch_spawner(Arc::clone(&timbre) as Arc<dyn orus_app::WatchSpawner>);
+    .with_watch_spawner(Arc::clone(&timbre) as Arc<dyn orus_app::WatchSpawner>)
+    .with_telemetry(telemetria);
     let mut app = app;
     if let Some(abrir) = abrir {
         app.set_open_url(move |url| abrir(url));

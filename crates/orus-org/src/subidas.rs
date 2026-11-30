@@ -136,9 +136,9 @@ pub async fn subir_archivo<C: ToolCaller + ?Sized>(
 
     let content_type = ticket
         .headers
-        .get("Content-Type")
-        .filter(|value| !value.is_empty())
-        .map(String::as_str)
+        .iter()
+        .find(|(clave, valor)| clave.eq_ignore_ascii_case("content-type") && !valor.is_empty())
+        .map(|(_, valor)| valor.as_str())
         .unwrap_or(mime);
 
     // Cliente normal, no la sesión MCP: la URL firmada no lleva el token.
@@ -148,9 +148,26 @@ pub async fn subir_archivo<C: ToolCaller + ?Sized>(
         .build()
         .map_err(OrgError::HttpClient)?;
 
-    let respuesta = http
+    let mut peticion = http
         .request(metodo, &ticket.upload_url)
-        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .header(reqwest::header::CONTENT_TYPE, content_type);
+    for (clave, valor) in &ticket.headers {
+        if clave.eq_ignore_ascii_case("content-type")
+            || clave.eq_ignore_ascii_case("host")
+            || clave.eq_ignore_ascii_case("content-length")
+            || clave.eq_ignore_ascii_case("connection")
+            || clave.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        if let (Ok(nombre), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(clave.as_bytes()),
+            reqwest::header::HeaderValue::from_str(valor),
+        ) {
+            peticion = peticion.header(nombre, val);
+        }
+    }
+    let respuesta = peticion
         .body(data.to_vec())
         .send()
         .await
@@ -215,11 +232,14 @@ pub async fn upload_chat_file<C: ToolCaller + ?Sized>(
     // mensaje ya se guardó para no duplicarlo (#84, P1).
     match caller.call("send_chat_message", args.clone()).await {
         Ok(_) => Ok(()),
-        Err(error) => match mensaje_ya_publicado(caller, room_id, &adjunto).await {
-            Ok(Some(())) => Ok(()),
-            Ok(None) => caller.call("send_chat_message", args).await.map(|_| ()),
-            Err(incierto) => Err(OrgError::ResultadoIncierto(format!("{error}; {incierto}"))),
-        },
+        Err(error) if puede_ser_ambiguo(&error) => {
+            match mensaje_ya_publicado(caller, room_id, &adjunto).await {
+                Ok(Some(())) => Ok(()),
+                Ok(None) => caller.call("send_chat_message", args).await.map(|_| ()),
+                Err(incierto) => Err(OrgError::ResultadoIncierto(format!("{error}; {incierto}"))),
+            }
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -294,18 +314,21 @@ pub async fn upload_advance<C: ToolCaller + ?Sized>(
     // está enlazado, reintentar crearía un segundo avance (#130).
     let texto = match caller.call("attach_task_files", args.clone()).await {
         Ok(texto) => texto,
-        Err(error) => match avance_ya_creado(caller, task_id, &adjunto).await {
-            Ok(Some(update_id)) => {
-                if update_id.is_empty() {
-                    return Err(OrgError::MissingUpdateId);
+        Err(error) if puede_ser_ambiguo(&error) => {
+            match avance_ya_creado(caller, task_id, &adjunto).await {
+                Ok(Some(update_id)) => {
+                    if update_id.is_empty() {
+                        return Err(OrgError::MissingUpdateId);
+                    }
+                    return Ok(update_id);
                 }
-                return Ok(update_id);
+                Ok(None) => caller.call("attach_task_files", args).await?,
+                Err(incierto) => {
+                    return Err(OrgError::ResultadoIncierto(format!("{error}; {incierto}")));
+                }
             }
-            Ok(None) => caller.call("attach_task_files", args).await?,
-            Err(incierto) => {
-                return Err(OrgError::ResultadoIncierto(format!("{error}; {incierto}")));
-            }
-        },
+        }
+        Err(error) => return Err(error),
     };
 
     #[derive(Debug, Deserialize)]
@@ -359,6 +382,22 @@ async fn avance_ya_creado<C: ToolCaller + ?Sized>(
     Err(OrgError::LimitExceeded(
         "get_task_files superó el tope de páginas".to_owned(),
     ))
+}
+
+fn puede_ser_ambiguo(error: &OrgError) -> bool {
+    !matches!(
+        error,
+        OrgError::RateLimited { .. }
+            | OrgError::InvalidInput(_)
+            | OrgError::InvalidJson { .. }
+            | OrgError::LimitExceeded(_)
+            | OrgError::InvalidOrgSlug(_)
+            | OrgError::InvalidEndpoint(_)
+            | OrgError::InsecureEndpoint(_)
+            | OrgError::SinEspacio { .. }
+            | OrgError::IncompleteConfig
+            | OrgError::NotConnected
+    )
 }
 
 /// Las alertas de la persona, con un tope fijo de 50.
@@ -490,5 +529,22 @@ impl Client {
     /// Responde a un avance.
     pub async fn comment_update(&self, task_id: &str, update_id: &str, body: &str) -> Result<()> {
         comment_update(self, task_id, update_id, body).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::puede_ser_ambiguo;
+    use crate::OrgError;
+
+    #[test]
+    fn errores_de_validacion_no_son_ambiguos_pero_tool_y_timeout_si() {
+        assert!(!puede_ser_ambiguo(&OrgError::InvalidEndpoint(
+            "url mala".to_owned(),
+        )));
+        assert!(puede_ser_ambiguo(&OrgError::Tool {
+            tool: "send_chat_message".to_owned(),
+            message: "se cayó la red".to_owned(),
+        }));
     }
 }

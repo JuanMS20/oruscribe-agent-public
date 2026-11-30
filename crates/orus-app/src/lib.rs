@@ -17,7 +17,7 @@ mod watch;
 
 pub use agent::{
     Agent, AgentError, AgentImage, AgentInput, AgentMessage, AgentProbe, AgentSecrets, AgentStep,
-    AgentView, Emisor, HarnessRunner, JournalEntryView, NoSecrets, ProveedorFn, Secrets, Toolset,
+    AgentView, Emisor, HarnessRunner, JournalEntryView, NoSecrets, ProveedorFn, Secrets,
     TurnRunner, Turno, WakeLog, normalizar_imagenes,
 };
 pub use approvals::{AgentApproval, ApprovalError, ApprovalQueue, nombre_accion};

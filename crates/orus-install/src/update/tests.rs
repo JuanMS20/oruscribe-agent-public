@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -18,8 +18,10 @@ use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
+use super::paquete::{NOMBRE_BINARIO, extraer_binario};
 use super::{
-    ApplyLock, Error, Keys, Manifest, TRUSTED_KEYS_B64, check, check_with_keys, download, swap,
+    ApplyLock, Error, Keys, Manifest, TRUSTED_KEYS_B64, check, check_with_keys, download,
+    download_con, responde_version, swap,
 };
 
 use super::rollback;
@@ -73,7 +75,26 @@ impl Servidor {
             .into_iter()
             .map(|(ruta, respuesta)| (ruta.to_owned(), respuesta))
             .collect();
+        Self::servir(mapa)
+    }
+
+    /// Rutas armadas con la URL base ya conocida: el manifiesto puede nombrar
+    /// la descarga del propio loopback.
+    fn con_base(rutas: impl FnOnce(&str) -> Vec<(&'static str, Vec<u8>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let direccion = listener.local_addr().unwrap();
+        let mapa = rutas(&format!("http://{direccion}"))
+            .into_iter()
+            .map(|(ruta, cuerpo)| (ruta.to_owned(), Ruta::ok(cuerpo)))
+            .collect();
+        Self::con_listener(listener, mapa)
+    }
+
+    fn servir(mapa: HashMap<String, Ruta>) -> Self {
+        Self::con_listener(TcpListener::bind("127.0.0.1:0").unwrap(), mapa)
+    }
+
+    fn con_listener(listener: TcpListener, mapa: HashMap<String, Ruta>) -> Self {
         listener.set_nonblocking(true).unwrap();
         let direccion = listener.local_addr().unwrap();
         let parar = Arc::new(AtomicBool::new(false));
@@ -779,24 +800,18 @@ async fn download_conserva_el_archivo_con_huella_buena() {
     .unwrap();
 
     assert_eq!(std::fs::read(&dest).unwrap().as_slice(), &cuerpo[..]);
-}
 
-#[tokio::test]
-async fn download_crea_la_carpeta_destino() {
-    let servidor = Servidor::nuevo(vec![("/x.exe", Ruta::ok(b"exe".to_vec()))]);
-    let dir = tempfile::tempdir().unwrap();
-    let dest = dir.path().join("sub").join("nuevo.exe");
-
+    // El destino puede colgar de una carpeta que todavía no existe.
+    let anidado = dir.path().join("sub").join("nuevo.exe");
     download(
         &reqwest::Client::new(),
         &servidor.url("/x.exe"),
-        &sha256_hex(b"exe"),
-        &dest,
+        &sha256_hex(cuerpo),
+        &anidado,
     )
     .await
     .unwrap();
-
-    assert!(dest.exists());
+    assert!(anidado.exists());
 }
 
 #[tokio::test]
@@ -833,6 +848,7 @@ fn swap_reemplaza_el_target() {
     swap(&descargado, &target).unwrap();
 
     assert_eq!(std::fs::read(&target).unwrap().as_slice(), &b"nuevo"[..]);
+    assert!(!descargado.exists(), "el .new quedó en disco");
 }
 
 /// El swap deja `target.old` como copia de rescate en los dos sistemas:
@@ -911,4 +927,281 @@ fn candado_una_actualizacion_a_la_vez() {
     assert!(candado.try_acquire().is_none());
     drop(guardia);
     assert!(candado.try_acquire().is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Extracción del paquete
+// ---------------------------------------------------------------------------
+
+/// Arma un `.tar.gz` con las entradas dadas, todas modo 0755.
+fn paquete_tar_gz(entradas: &[(&str, &[u8])]) -> Vec<u8> {
+    let comprimido = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut constructor = tar::Builder::new(comprimido);
+    for (nombre, cuerpo) in entradas {
+        let mut cabecera = tar::Header::new_gnu();
+        cabecera.set_mode(0o755);
+        cabecera.set_size(cuerpo.len() as u64);
+        cabecera.set_cksum();
+        constructor
+            .append_data(&mut cabecera, nombre, *cuerpo)
+            .expect("entrada del tar");
+    }
+    constructor
+        .into_inner()
+        .expect("cerrar el tar")
+        .finish()
+        .expect("cerrar el gzip")
+}
+
+/// Como [`paquete_tar_gz`], con un nombre crudo en la cabecera: el constructor
+/// de `tar` rechaza rutas absolutas y con `..`, y acá hace falta una que apunte
+/// fuera del destino.
+fn paquete_con_ruta_cruda(nombre: &[u8], cuerpo: &[u8]) -> Vec<u8> {
+    let comprimido = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut constructor = tar::Builder::new(comprimido);
+    let mut cabecera = tar::Header::new_gnu();
+    cabecera.set_mode(0o755);
+    cabecera.set_size(cuerpo.len() as u64);
+    {
+        let gnu = cabecera.as_gnu_mut().expect("cabecera gnu");
+        gnu.name[..nombre.len()].copy_from_slice(nombre);
+    }
+    cabecera.set_cksum();
+    constructor
+        .append(&cabecera, cuerpo)
+        .expect("entrada cruda del tar");
+    constructor
+        .into_inner()
+        .expect("cerrar el tar")
+        .finish()
+        .expect("cerrar el gzip")
+}
+
+fn paquete_en(dir: &Path, contenido: &[u8]) -> PathBuf {
+    let ruta = dir.join("paquete.tar.gz");
+    std::fs::write(&ruta, contenido).expect("paquete");
+    ruta
+}
+
+#[test]
+fn extraer_deja_los_bytes_y_el_modo_del_binario() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = paquete_en(
+        dir.path(),
+        &paquete_tar_gz(&[
+            ("install.sh", b"#!/bin/sh\necho hola\n"),
+            (NOMBRE_BINARIO, b"soy el binario nuevo"),
+        ]),
+    );
+    let destino = dir.path().join("nuevo");
+
+    extraer_binario(&paquete, &destino).expect("extraer");
+
+    assert_eq!(
+        std::fs::read(&destino).expect("binario extraído"),
+        b"soy el binario nuevo",
+        "el contenido no es el de la entrada del binario"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let modo = std::fs::metadata(&destino)
+            .expect("metadatos")
+            .permissions()
+            .mode();
+        assert_eq!(
+            modo & 0o777,
+            0o755,
+            "el binario tiene que quedar ejecutable"
+        );
+    }
+}
+
+#[test]
+fn extraer_sin_el_binario_es_un_error_que_lo_nombra() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = paquete_en(
+        dir.path(),
+        &paquete_tar_gz(&[("install.sh", b"#!/bin/sh\necho hola\n")]),
+    );
+    let destino = dir.path().join("nuevo");
+
+    let error = extraer_binario(&paquete, &destino).expect_err("falta el binario");
+
+    assert!(
+        error.to_string().contains(NOMBRE_BINARIO),
+        "el error no nombra el binario que falta: {error}"
+    );
+    assert!(!destino.exists(), "no puede quedar un destino vacío");
+}
+
+#[test]
+fn extraer_un_gzip_roto_es_un_error_claro() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = paquete_en(dir.path(), b"esto no es un gzip");
+    let destino = dir.path().join("nuevo");
+
+    let error = extraer_binario(&paquete, &destino).expect_err("gzip roto");
+
+    assert!(
+        error
+            .to_string()
+            .contains("paquete de actualización está roto"),
+        "el error no explica que el paquete está roto: {error}"
+    );
+    assert!(!destino.exists(), "no puede quedar un destino a medias");
+}
+
+#[test]
+fn extraer_no_usa_las_rutas_del_tar() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = paquete_en(
+        dir.path(),
+        &paquete_con_ruta_cruda(b"/etc/oruscribe-agente", b"binario"),
+    );
+    let destino = dir.path().join("nuevo");
+
+    extraer_binario(&paquete, &destino).expect("extraer");
+
+    assert_eq!(std::fs::read(&destino).expect("binario"), b"binario");
+    assert!(
+        !dir.path().join("etc").exists(),
+        "el tar creó una carpeta a partir de su propia ruta"
+    );
+}
+
+/// El binario que no contesta `--version` no llega al swap: en Linux se
+/// comprueba sobre el `.new` extraído, antes de pisar el que corre, y el
+/// original queda intacto.
+#[test]
+fn un_binario_que_no_responde_version_no_pisa_el_original() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = paquete_en(
+        dir.path(),
+        &paquete_tar_gz(&[(NOMBRE_BINARIO, b"esto no es un ejecutable")]),
+    );
+    let target = dir.path().join("app");
+    std::fs::write(&target, b"original").expect("binario original");
+    let nuevo = dir.path().join("app.new");
+
+    extraer_binario(&paquete, &nuevo).expect("extraer");
+    assert!(
+        !responde_version(&nuevo),
+        "un archivo de texto no puede contestar --version"
+    );
+    if responde_version(&nuevo) {
+        swap(&nuevo, &target).expect("swap");
+    }
+
+    assert_eq!(
+        std::fs::read(&target).expect("original"),
+        b"original",
+        "se pisó el original con un binario que no arranca"
+    );
+}
+
+/// La otra cara: un binario que sí contesta `--version` pasa la comprobación.
+#[cfg(unix)]
+#[test]
+fn un_binario_que_responde_version_pasa_la_comprobacion() {
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = paquete_en(
+        dir.path(),
+        &paquete_tar_gz(&[(NOMBRE_BINARIO, b"#!/bin/sh\necho 9.9.9\nexit 0\n")]),
+    );
+    let nuevo = dir.path().join("app.new");
+
+    extraer_binario(&paquete, &nuevo).expect("extraer");
+
+    assert!(
+        responde_version(&nuevo),
+        "el binario extraído tiene que contestar --version"
+    );
+}
+
+/// El flujo que hace `apply_update`: `check` con llaves desechables, descarga
+/// con aviso de bytes, extracción del paquete (Linux), verificación del
+/// binario extraído antes de pisar nada y swap.
+#[tokio::test]
+async fn el_flujo_completo_deja_el_binario_nuevo() {
+    // Un script que contesta `--version` en Linux; en el resto de sistemas no
+    // hay forma de fabricar un ejecutable que corra, así que el artefacto es un
+    // archivo opaco y la verificación se salta.
+    #[cfg(unix)]
+    let binario: Vec<u8> =
+        b"#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 9.9.9; exit 0; }\nexit 1\n".to_vec();
+    #[cfg(not(unix))]
+    let binario: Vec<u8> = b"exe nuevo".to_vec();
+
+    #[cfg(unix)]
+    let descarga = paquete_tar_gz(&[(NOMBRE_BINARIO, &binario)]);
+    #[cfg(not(unix))]
+    let descarga = binario.clone();
+
+    #[cfg(unix)]
+    let ruta = "/paquete.tar.gz";
+    #[cfg(not(unix))]
+    let ruta = "/x.exe";
+
+    let servidor = Servidor::con_base(|base| {
+        let cuerpo_manifiesto = cuerpo_manifiesto(&format!("{base}{ruta}"), &sha256_hex(&descarga));
+        vec![
+            ("/latest.json", cuerpo_manifiesto.clone()),
+            ("/latest.json.sig", firma(7, &cuerpo_manifiesto)),
+            (ruta, descarga.clone()),
+        ]
+    });
+    let http = reqwest::Client::new();
+    let info = check_with_keys(&http, &servidor.url("/latest.json"), "0.1.0", &llaves(&[7]))
+        .await
+        .expect("check");
+    assert!(info.available, "el manifiesto tiene que anunciar la nueva");
+
+    let dir = tempfile::tempdir().expect("carpeta temporal");
+    let paquete = dir.path().join("app.new.pkg");
+    let mut avisos: Vec<(u64, Option<u64>)> = Vec::new();
+    download_con(
+        &http,
+        &info.url,
+        &info.sha256,
+        &paquete,
+        &mut |recibidos, total| avisos.push((recibidos, total)),
+    )
+    .await
+    .expect("descarga");
+    assert_eq!(
+        avisos.last().copied(),
+        Some((descarga.len() as u64, Some(descarga.len() as u64))),
+        "la descarga tiene que avisar del tamaño completo"
+    );
+
+    let target = dir
+        .path()
+        .join(if cfg!(windows) { "app.exe" } else { "app" });
+    std::fs::write(&target, b"viejo").expect("binario viejo");
+
+    #[cfg(unix)]
+    {
+        let nuevo = dir.path().join("app.new");
+        extraer_binario(&paquete, &nuevo).expect("extraer");
+        let estado = std::process::Command::new(&nuevo)
+            .arg("--version")
+            .status()
+            .expect("ejecutar el binario nuevo");
+        assert!(
+            estado.success(),
+            "el binario extraído no responde --version"
+        );
+        swap(&nuevo, &target).expect("swap");
+    }
+    #[cfg(not(unix))]
+    {
+        swap(&paquete, &target).expect("swap");
+    }
+
+    assert_eq!(
+        std::fs::read(&target).expect("destino"),
+        binario,
+        "el destino no quedó con los bytes nuevos"
+    );
 }

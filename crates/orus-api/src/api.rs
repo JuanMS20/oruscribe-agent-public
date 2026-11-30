@@ -1,6 +1,6 @@
 //! El borde HTTP de la app: `Api`, sus constructores y `router()`/`serve()`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -27,7 +27,9 @@ pub struct Api {
     version: String,
     bell_status: Arc<dyn BellStatus>,
     autostart: Arc<dyn Autostart>,
-    http: reqwest::Client,
+    /// Perezoso: construir el cliente TLS cuesta milisegundos en cada arranque
+    /// y solo lo usan las rutas de catálogo y voz.
+    http: OnceLock<reqwest::Client>,
     models_url: String,
     modelos: Arc<Mutex<CacheModelos>>,
     pick_folder: Option<Arc<dyn PickFolder>>,
@@ -46,7 +48,7 @@ impl Api {
             version: String::new(),
             bell_status: Arc::new(SinTimbre),
             autostart: Arc::new(SinAutostart),
-            http: reqwest::Client::new(),
+            http: OnceLock::new(),
             models_url: URL_CATALOGO.to_owned(),
             modelos: Arc::new(Mutex::new(CacheModelos::default())),
             pick_folder: None,
@@ -146,13 +148,18 @@ impl Api {
             Arc::clone(&self.bell_status),
             Arc::clone(&self.autostart),
             self.models_url.clone(),
-            self.http.clone(),
+            self.cliente(),
             Arc::clone(&self.modelos),
             self.pick_folder.clone(),
             Arc::clone(&self.setup),
             Arc::clone(&self.update),
             Arc::clone(&self.quit),
         )
+    }
+
+    /// El cliente HTTP compartido del borde, creado la primera vez que se usa.
+    fn cliente(&self) -> reqwest::Client {
+        self.http.get_or_init(reqwest::Client::new).clone()
     }
 
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {

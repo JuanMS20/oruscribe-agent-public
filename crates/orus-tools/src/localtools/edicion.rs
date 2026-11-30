@@ -163,12 +163,12 @@ mod tests {
     }
 
     async fn correr(set: &Arc<Set>, nombre: &str, args: Value) -> Result<String, String> {
-        let herramientas = set.tools();
+        let herramientas = set.tools_pi();
         let herramienta = herramientas
             .iter()
             .find(|herramienta| herramienta.spec().name == nombre)
             .expect("herramienta registrada");
-        if nombre == "local_edit_file" {
+        if nombre == "edit" {
             assert_eq!(herramienta.risk(), Some(Risk::Write));
         }
         herramienta
@@ -186,7 +186,7 @@ mod tests {
 
         let salida = correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "dos",
@@ -220,7 +220,7 @@ mod tests {
 
         correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "linea uno\nlinea dos",
@@ -248,7 +248,7 @@ mod tests {
 
         correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "uno\r\ndos",
@@ -270,7 +270,7 @@ mod tests {
 
         let error = correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "uno",
@@ -291,7 +291,7 @@ mod tests {
 
         correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "uno",
@@ -313,7 +313,7 @@ mod tests {
 
         let error = correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "xxx",
@@ -340,7 +340,7 @@ mod tests {
 
         let error = correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "x",
@@ -365,7 +365,7 @@ mod tests {
 
         let error = correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "x",
@@ -399,14 +399,14 @@ mod tests {
 
         correr(
             &set,
-            "local_write_file",
+            "write",
             json!({"path": ruta.to_string_lossy(), "content": "original"}),
         )
         .await
         .expect("escribir");
         correr(
             &set,
-            "local_edit_file",
+            "edit",
             json!({
                 "path": ruta.to_string_lossy(),
                 "old_string": "original",

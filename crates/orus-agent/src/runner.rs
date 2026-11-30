@@ -855,8 +855,11 @@ pub(crate) mod tests {
         assert_eq!(runner.usage.completion, 4);
     }
 
+    /// El cupo se mira antes de abrir la llamada y después de recibirla: en el
+    /// segundo caso la respuesta final se conserva pero no se presenta como
+    /// éxito, y el tope viaja al proveedor.
     #[tokio::test]
-    async fn presupuesto_agotado_no_hace_ni_el_primer_pedido() {
+    async fn presupuesto_agotado_corta_antes_y_despues_del_pedido() {
         let proveedor = Arc::new(ProveedorFalso::nuevo(vec![Paso::Responde(
             respuesta_texto("no debía pedirse"),
         )]));
@@ -879,10 +882,7 @@ pub(crate) mod tests {
             0,
             "un cupo agotado no puede abrir otra llamada al proveedor"
         );
-    }
 
-    #[tokio::test]
-    async fn presupuesto_conserva_la_respuesta_final_pero_no_la_devolver_como_exito() {
         let proveedor = Arc::new(ProveedorFalso::nuevo(vec![Paso::Responde(
             respuesta_con_uso("listo", 8, 4),
         )]));
@@ -953,23 +953,21 @@ pub(crate) mod tests {
     /// llamadas que nunca se ejecutaron no dejan tool_use huérfano (issue #93).
     #[tokio::test]
     async fn la_parcial_sin_texto_no_ensucia_el_historial() {
-        for parcial in [
-            respuesta_con_uso("", 8, 4),
-            ChatReply {
-                message: Message {
-                    role: "assistant".to_owned(),
-                    tool_calls: Some(vec![ToolCall {
-                        id: "c1".to_owned(),
-                        name: "leer".to_owned(),
-                        args: json!({"ruta": "a"}),
-                        invalid_args: false,
-                    }]),
-                    ..Message::default()
-                },
-                prompt_tokens: 8,
-                completion_tokens: 4,
+        let con_llamadas = ChatReply {
+            message: Message {
+                role: "assistant".to_owned(),
+                tool_calls: Some(vec![ToolCall {
+                    id: "c1".to_owned(),
+                    name: "leer".to_owned(),
+                    args: json!({"ruta": "a"}),
+                    invalid_args: false,
+                }]),
+                ..Message::default()
             },
-        ] {
+            prompt_tokens: 8,
+            completion_tokens: 4,
+        };
+        for parcial in [respuesta_con_uso("", 8, 4), con_llamadas] {
             let proveedor = Arc::new(ProveedorFalso::nuevo(vec![Paso::Falla(
                 ProviderError::local("la respuesta se cortó").con_parcial(parcial),
             )]));
@@ -1075,8 +1073,10 @@ pub(crate) mod tests {
         );
     }
 
+    /// Cancelar durante la pausa del reintento o durante la espera del
+    /// proveedor corta el turno sin otra llamada.
     #[tokio::test]
-    async fn reintento_abandona_si_se_cancela() {
+    async fn abandona_al_cancelar_el_reintento_o_la_espera_del_proveedor() {
         let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
             Paso::Falla(ProviderError::http(429, String::new())),
             Paso::Falla(ProviderError::http(429, String::new())),
@@ -1093,9 +1093,21 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             token_hijo.cancelar();
         });
-
         let (_, resultado) = runner.run(&pedido_usuario("hi"), &token).await;
+        assert!(matches!(resultado, Err(RunnerError::Cancelado)));
+        assert_eq!(proveedor.llamadas(), 1);
 
+        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![Paso::EsperaSiempre]));
+        let mut runner = Runner::new(como_proveedor(&proveedor), "m");
+        runner.mode = Some(Mode::ReadOnly);
+
+        let token = CancelToken::new();
+        let token_hijo = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token_hijo.cancelar();
+        });
+        let (_, resultado) = runner.run(&pedido_usuario("hi"), &token).await;
         assert!(matches!(resultado, Err(RunnerError::Cancelado)));
         assert_eq!(proveedor.llamadas(), 1);
     }
@@ -1117,25 +1129,6 @@ pub(crate) mod tests {
                 .expect("todos los esperadores despiertan")
                 .expect("la tarea no falla");
         }
-    }
-
-    #[tokio::test]
-    async fn abandona_durante_la_espera_del_proveedor() {
-        let proveedor = Arc::new(ProveedorFalso::nuevo(vec![Paso::EsperaSiempre]));
-        let mut runner = Runner::new(como_proveedor(&proveedor), "m");
-        runner.mode = Some(Mode::ReadOnly);
-
-        let token = CancelToken::new();
-        let token_hijo = token.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            token_hijo.cancelar();
-        });
-
-        let (_, resultado) = runner.run(&pedido_usuario("hi"), &token).await;
-
-        assert!(matches!(resultado, Err(RunnerError::Cancelado)));
-        assert_eq!(proveedor.llamadas(), 1);
     }
 
     #[tokio::test]
@@ -1299,8 +1292,10 @@ pub(crate) mod tests {
 
     /// Tras una herramienta, un proveedor en blanco se reintenta con un aviso
     /// que no queda en el historial; si insiste, el error sigue siendo visible.
+    /// «continua» tras un fallo deja un `user` final sobre el `tool` y el vacío
+    /// se reintenta igual.
     #[tokio::test]
-    async fn respuesta_vacia_tras_herramienta_se_reintenta_con_aviso() {
+    async fn respuesta_vacia_se_reintenta_tras_herramienta() {
         let vacia = || {
             Paso::Falla(ProviderError::local(
                 "el proveedor no devolvió ninguna respuesta",
@@ -1341,16 +1336,9 @@ pub(crate) mod tests {
         }
         assert_eq!(insistente.llamadas(), 4);
         assert_eq!(roles(&hist), "user,assistant,tool");
-    }
 
-    /// «continua» tras un fallo deja un `user` final sobre el `tool`: el vacío
-    /// debe reintentarse igual que cuando el `tool` es el último mensaje.
-    #[tokio::test]
-    async fn respuesta_vacia_se_reintenta_aunque_continua_siga_a_la_herramienta() {
         let proveedor = Arc::new(ProveedorFalso::nuevo(vec![
-            Paso::Falla(ProviderError::local(
-                "el proveedor no devolvió ninguna respuesta",
-            )),
+            vacia(),
             Paso::Responde(respuesta_texto("seguimos")),
         ]));
         let mut runner = Runner::new(como_proveedor(&proveedor), "m");
@@ -1366,7 +1354,6 @@ pub(crate) mod tests {
         historial.extend(pedido_usuario("continua"));
 
         let (_, resultado) = runner.run(&historial, &CancelToken::new()).await;
-
         assert!(resultado.is_ok(), "no se recuperó del vacío: {resultado:?}");
         assert_eq!(proveedor.llamadas(), 2);
     }

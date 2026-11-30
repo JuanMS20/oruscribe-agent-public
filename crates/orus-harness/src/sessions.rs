@@ -13,7 +13,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
-use orus_config::clean_path;
 use orus_core::Message;
 use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -29,9 +28,17 @@ type VersionEscrita = (i64, DateTime<Utc>);
 type Escritas = Mutex<HashMap<PathBuf, VersionEscrita>>;
 
 static ESCRITAS: OnceLock<Escritas> = OnceLock::new();
+static ESCRITURA_MU: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn escritas() -> &'static Escritas {
     ESCRITAS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn candado_escritura() -> std::sync::MutexGuard<'static, ()> {
+    ESCRITURA_MU
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 /// Una conversación guardada. El registro es la fuente de verdad: si el
@@ -261,6 +268,7 @@ impl Store {
         if ses.version == 0 {
             ses.version = VERSION;
         }
+        let _guard = candado_escritura();
         let destino = self.path(&ses.id)?;
         // Se compara contra la última versión que este proceso escribió. Un
         // `Session` nuevo no es un cambio ajeno: la app lo reconstruye en cada
@@ -379,16 +387,25 @@ impl Store {
 
     /// Borra una sesión. Un archivo ausente no es error.
     pub fn delete(&self, id: &str) -> Result<(), SessionsError> {
+        let _guard = candado_escritura();
         let ruta = self.path(id)?;
-        match fs::remove_file(ruta) {
+        let res = match fs::remove_file(&ruta) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
+        };
+        if res.is_ok() {
+            escritas()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&ruta);
         }
+        res
     }
 
     /// Borra cada sesión de este almacén y deja los demás archivos en paz.
     pub fn clear(&self) -> Result<(), SessionsError> {
+        let _guard = candado_escritura();
         let entradas = match fs::read_dir(&self.dir) {
             Ok(entradas) => entradas,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -407,9 +424,20 @@ impl Store {
             if id_de_archivo(&nombre, &self.prefix).is_none() {
                 continue;
             }
-            match fs::remove_file(entrada.path()) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            let ruta = entrada.path();
+            match fs::remove_file(&ruta) {
+                Ok(()) => {
+                    escritas()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(&ruta);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    escritas()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(&ruta);
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -436,19 +464,6 @@ pub fn title(msgs: &[Message]) -> String {
         return texto.to_string();
     }
     format!("Sesión del {}", Local::now().format("%-d/%-m/%Y"))
-}
-
-/// Compara dos carpetas como lo hace el sistema: Windows sin distinguir
-/// mayúsculas, el resto exacto.
-pub fn same_cwd(a: &str, b: &str) -> bool {
-    let a = clean_path(Path::new(a));
-    let b = clean_path(Path::new(b));
-    if cfg!(windows) {
-        // Aproximación de igualdad sin distinguir mayúsculas para rutas de Windows.
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    } else {
-        a == b
-    }
 }
 
 // El cero de time.Time se escribe "0001-01-01T00:00:00Z".
@@ -848,5 +863,30 @@ mod tests {
             .save(Some(&mut ses))
             .expect("cien temporales viejos no pueden bloquear el guardado");
         assert_eq!(store.load(&ses.id).unwrap().id, ses.id);
+    }
+
+    #[test]
+    fn delete_y_clear_limpian_el_registro_en_memoria_de_escritas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            dir: dir.path().to_path_buf(),
+            prefix: "c-".to_string(),
+        };
+        let mut s1 = new("", "m");
+        let mut s2 = new("", "m");
+        store.save(Some(&mut s1)).unwrap();
+        store.save(Some(&mut s2)).unwrap();
+
+        let r1 = store.path(&s1.id).unwrap();
+        let r2 = store.path(&s2.id).unwrap();
+        assert!(escritas().lock().unwrap().contains_key(&r1));
+        assert!(escritas().lock().unwrap().contains_key(&r2));
+
+        store.delete(&s1.id).unwrap();
+        assert!(!escritas().lock().unwrap().contains_key(&r1));
+        assert!(escritas().lock().unwrap().contains_key(&r2));
+
+        store.clear().unwrap();
+        assert!(!escritas().lock().unwrap().contains_key(&r2));
     }
 }

@@ -2,7 +2,7 @@
 import { T } from "./i18n.js";
 import { $, showEl, toast } from "./dom.js";
 import { api, REFRESH_TIMEOUT_MS, LOAD_RETRY_MS, LOAD_RETRY_MAX_MS, paginaDe } from "./api.js";
-import { S, R, fotoDe, saveSnapshot } from "./state.js";
+import { S, R, fotoDe, saveSnapshot, pintarDiferido } from "./state.js";
 import { clasificarCarga, esEstadoSesionTerminada } from "./estados.mjs";
 import { render } from "./navegacion.js";
 import { loadAgent } from "./views/agent.js";
@@ -40,27 +40,25 @@ async function refreshMe(attempt) {
   const st = await api("/api/state").catch(() => null);
   if (generacion !== R.meGeneracion) return;
   if (!st) {
-    // Un error de red no corta la cadena: antes un solo fallo dejaba las
-    // iniciales para siempre si no había foco ni refresco.
-    if (attempt < 10) programarRefreshMe(attempt + 1, attempt < 4 ? 1500 : 10000);
+    // Un error de red no corta la cadena de golpe: un fallo aislado en el
+    // arranque dejaría las iniciales para siempre si no hay foco ni refresco.
+    if (attempt < 1) programarRefreshMe(attempt + 1, 1500);
     return;
   }
   if (st.status !== "ready" || !st.me) return;
   S.me = st.me;
   renderMe();
-  if (!fotoDe(st.me) && attempt < 10) {
-    programarRefreshMe(attempt + 1, attempt < 4 ? 1500 : 10000);
-  }
+  if (!fotoDe(st.me) && attempt < 1) programarRefreshMe(attempt + 1, 1500);
 }
 
 // Los fallos de carga dejan los datos que ya había en pantalla: la ventana
 // muestra lo último que llegó. Sin un aviso por cada ruta (es ruido), un aviso
 // único y calmo con reintentar marca que el fallo no es datos viejos.
-export async function refreshAll() {
+export async function refreshAll(estadoPrevio) {
   if (quitting) return;
   const generacion = R.meGeneracion;
   if (refreshInFlight && refreshInFlight.generacion === generacion) return refreshInFlight.promesa;
-  const promesa = refreshAllNow(generacion);
+  const promesa = refreshAllNow(generacion, estadoPrevio);
   refreshInFlight = { generacion, promesa };
   try {
     return await promesa;
@@ -71,13 +69,15 @@ export async function refreshAll() {
 
 const LOAD_RETRY_429_MS = 60000;
 
-async function refreshAllNow(generacion) {
+async function refreshAllNow(generacion, estadoPrevio) {
   const quick = [
     api("/api/tasks", { timeout: REFRESH_TIMEOUT_MS }),
     api("/api/rooms", { timeout: REFRESH_TIMEOUT_MS }),
     api("/api/alerts", { timeout: REFRESH_TIMEOUT_MS }),
     api("/api/mentions", { timeout: REFRESH_TIMEOUT_MS }),
-    api("/api/state", { timeout: REFRESH_TIMEOUT_MS })
+    // El arranque ya leyó /api/state para decidir qué pantalla abrir: la misma
+    // respuesta sirve aquí y se evita un segundo viaje idéntico.
+    estadoPrevio ? Promise.resolve(estadoPrevio) : api("/api/state", { timeout: REFRESH_TIMEOUT_MS })
   ];
   let rateLimited = null;
   const [tasks, rooms, alerts, mentions, state] = await Promise.all(
@@ -137,7 +137,9 @@ async function refreshAllNow(generacion) {
   // reconexión, no un panel vacío que parece «nada pendiente».
   if (llegaron) S.loaded = true;
   saveSnapshot();
-  render();
+  // Un solo repintado al final del lote: los loaders de abajo también marcan el
+  // suyo y el navegador los junta en el mismo cuadro.
+  pintarDiferido(render);
   if (rateLimited) return;
   loadGoals(false);
   loadPeriods(false);

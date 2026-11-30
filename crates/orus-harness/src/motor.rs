@@ -13,7 +13,7 @@ use crate::aprobaciones::{aprobador_con_externo, aprobador_plan_con_externo};
 use crate::prompt::{agregar_skills, agregar_subagente, config_local, sistema_del_turno};
 use crate::sessions::{Session, Store};
 use crate::skills;
-use crate::turno::{Toolset, Turno};
+use crate::turno::Turno;
 
 use super::{ErrorTurno, TurnoReal, inicio};
 
@@ -22,11 +22,9 @@ use super::{ErrorTurno, TurnoReal, inicio};
 mod tests;
 
 #[cfg(test)]
-use crate::aprobaciones::{aprobador, aprobador_plan, interpretar_respuesta, texto_prompt_llamada};
-#[cfg(test)]
 use crate::prompt::prompt_sistema;
 #[cfg(test)]
-use crate::{ApproveRiskFn, ORG_NOTE_SIN_SESION, instructions, mcptools, sessions};
+use crate::{ApproveRiskFn, instructions, mcptools, sessions};
 #[cfg(test)]
 use orus_agent::{ApproveFn, CancelToken, Tool};
 #[cfg(test)]
@@ -94,7 +92,7 @@ where
     // Las skills se cargan antes de armar las herramientas locales: sus
     // carpetas entran como raíces de solo lectura, para que el modelo pueda
     // abrir los `references/*.md` que el bloque de la skill le promete.
-    let skills = if turno.cerebro || turno.no_skills || turno.folders.is_empty() {
+    let skills = if turno.cerebro || turno.folders.is_empty() {
         None
     } else {
         Some(skills::load(Path::new(&turno.cwd), true))
@@ -115,14 +113,7 @@ where
     };
     let mut herramientas = turno.org_tools.clone();
     if let Some(locales) = &locales {
-        herramientas.extend(if turno.cerebro {
-            locales.tools_pi()
-        } else {
-            match turno.toolset {
-                Toolset::Full => locales.tools(),
-                Toolset::Pi => locales.tools_pi(),
-            }
-        });
+        herramientas.extend(locales.tools_pi());
     }
     let mut riesgos: HashMap<String, Option<Risk>> = HashMap::new();
     for herramienta in &herramientas {
@@ -148,11 +139,6 @@ where
         );
     }
     // La memoria va después del subagente para que `task` no la vea
-    // Si el índice no abrió, la CLI no pasa nada.
-    if let Some(memoria) = &turno.memoria {
-        riesgos.insert(memoria.spec().name.clone(), memoria.risk());
-        herramientas.push(Arc::clone(memoria));
-    }
     let riesgos = Arc::new(riesgos);
     let emitir = Arc::new(emitir);
     let al_token: OnTokenFn = {
@@ -186,14 +172,8 @@ where
             emitir(evento);
         })
     };
-    let aprobar = aprobador_con_externo(
-        turno.approve.clone(),
-        Arc::clone(&riesgos),
-        turno.yes,
-        turno.allow_exec,
-        turno.es_tty,
-    );
-    let aprobar_plan = aprobador_plan_con_externo(turno.approve.clone(), turno.yes, turno.es_tty);
+    let aprobar = aprobador_con_externo(turno.approve.clone(), Arc::clone(&riesgos));
+    let aprobar_plan = aprobador_plan_con_externo(turno.approve.clone());
     // Las reglas recordadas se aplican antes de preguntar:
     // el runner no llama a `approve` cuando `allow_rule` responde que sí.
     let regla_permitida: AllowRuleFn = Arc::new(|llamada: &ToolCall, riesgo: Risk| {

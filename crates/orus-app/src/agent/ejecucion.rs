@@ -54,7 +54,7 @@ impl Agent {
         let mensaje;
         let tasa_in = turno.cost_input_per_mtok;
         let tasa_out = turno.cost_output_per_mtok;
-        let (generacion, cancel, sesion) = {
+        let (generacion, cancel, mut sesion, debe_guardar, antes) = {
             let mut estado = lock(&self.estado);
             if estado.busy || estado.setup {
                 return Err(AgentError::Busy);
@@ -80,7 +80,7 @@ impl Agent {
             estado.model = turno.modelo.clone();
             let cancel = CancelToken::new();
             estado.cancel = Some(cancel.clone());
-            let mut sesion = Session {
+            let sesion = Session {
                 version: sessions::VERSION,
                 id: estado.conversation_id.clone(),
                 owner_id: String::new(),
@@ -95,14 +95,16 @@ impl Agent {
                 cost_usd: estado.cost_usd,
                 cwd: String::new(),
             };
-            if !self.borrada(&sesion.id)
-                && let Err(error) = self.conversations.save(&mut sesion)
-            {
-                *estado = antes;
-                return Err(AgentError::Save(error.to_string()));
-            }
-            (estado.generation, cancel, sesion)
+            let debe_guardar = !self.borrada(&sesion.id);
+            (estado.generation, cancel, sesion, debe_guardar, antes)
         };
+        if debe_guardar && let Err(error) = self.conversations.save(&mut sesion) {
+            let mut estado = lock(&self.estado);
+            if estado.generation == generacion {
+                *estado = antes;
+            }
+            return Err(AgentError::Save(error.to_string()));
+        }
         turno.mensaje = mensaje;
         let uso = Arc::new(Mutex::new((0i64, 0i64)));
         let emitir = self.emisor(generacion, Arc::clone(&uso));

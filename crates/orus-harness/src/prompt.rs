@@ -5,7 +5,7 @@ use std::sync::Arc;
 use orus_agent::{Provider, Risk, Subagent, Tool, read_tools};
 use orus_tools::journal;
 
-use super::{ErrorTurno, Toolset, TurnoReal};
+use super::{ErrorTurno, TurnoReal};
 use crate::{instructions, skills};
 
 fn texto_programas(texto: &mut String, programas: &[String], herramienta: &str) {
@@ -19,20 +19,18 @@ fn texto_programas(texto: &mut String, programas: &[String], herramienta: &str) 
     }
 }
 
-/// Las instrucciones del proyecto, salvo `--no-agents-md`, y el sistema ya
-/// renderizado.
+/// Las instrucciones del proyecto y el sistema ya renderizado.
 pub(super) fn sistema_del_turno(turno: &TurnoReal<'_>) -> std::result::Result<String, ErrorTurno> {
     let instrucciones = if turno.folders.is_empty() {
         instructions::Instructions::default()
     } else {
-        instructions::discover(Path::new(&turno.cwd), !turno.no_agents_md)?
+        instructions::discover(Path::new(&turno.cwd), true)?
     };
     Ok(prompt_sistema(
         &turno.cwd,
         &turno.programas,
         &instrucciones,
         !turno.org_tools.is_empty(),
-        turno.toolset,
         !turno.folders.is_empty(),
     ))
 }
@@ -108,7 +106,6 @@ pub(super) fn prompt_sistema(
     programas: &[String],
     instrucciones: &instructions::Instructions,
     con_oruscribe: bool,
-    toolset: Toolset,
     con_locales: bool,
 ) -> String {
     let mut texto = format!(
@@ -135,15 +132,10 @@ pub(super) fn prompt_sistema(
         );
     }
     if con_locales {
-        match toolset {
-            Toolset::Pi => {
-                texto.push_str(
-                    "Tienes read, write, edit y bash. bash ejecuta en la carpeta de trabajo; no es una jaula del sistema.\n",
-                );
-                texto_programas(&mut texto, programas, "bash");
-            }
-            Toolset::Full => texto_programas(&mut texto, programas, "local_run_command"),
-        }
+        texto.push_str(
+            "Tienes read, write, edit y bash. bash ejecuta en la carpeta de trabajo; no es una jaula del sistema.\n",
+        );
+        texto_programas(&mut texto, programas, "bash");
     } else {
         texto.push_str(
             "No tienes herramientas locales: no hay carpetas permitidas. No leas, escribas ni ejecutes nada en este equipo.\n",
